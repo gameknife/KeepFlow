@@ -1,0 +1,14 @@
+# Local credentials, private database, and exports
+/.private/
+/分享图片/
+/node_modules/
+/dist/
+/KeepFlow.exe
+/src-tauri/target/
+/src-tauri/gen/schemas/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+.env.*
+!.env.example

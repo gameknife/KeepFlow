@@ -1,0 +1,3636 @@
+use crate::models::*;
+use anyhow::{Context, Result};
+use chrono::{DateTime, Duration, Local, NaiveDate, Timelike, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use uuid::Uuid;
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    db_path: PathBuf,
+    root_dir: PathBuf,
+    machine_id: String,
+}
+
+const SCHEMA_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS kv_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT '默认分组',
+    lifecycle_status TEXT NOT NULL DEFAULT 'active',
+    github_repo TEXT,
+    default_branch TEXT,
+    is_private INTEGER NOT NULL DEFAULT 0,
+    stars INTEGER NOT NULL DEFAULT 0,
+    progress_mode TEXT NOT NULL DEFAULT 'auto',
+    progress_value INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_path_bindings (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    machine_id TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    normalized_path TEXT NOT NULL,
+    is_primary INTEGER NOT NULL DEFAULT 1,
+    is_alias INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(project_id, machine_id, normalized_path)
+);
+
+CREATE TABLE IF NOT EXISTS git_status_snapshot (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    branch TEXT NOT NULL DEFAULT '',
+    ahead INTEGER NOT NULL DEFAULT 0,
+    behind INTEGER NOT NULL DEFAULT 0,
+    staged_count INTEGER NOT NULL DEFAULT 0,
+    modified_count INTEGER NOT NULL DEFAULT 0,
+    untracked_count INTEGER NOT NULL DEFAULT 0,
+    stash_count INTEGER NOT NULL DEFAULT 0,
+    dirty_files_json TEXT NOT NULL DEFAULT '[]',
+    last_commit_hash TEXT,
+    last_commit_subject TEXT,
+    last_commit_at TEXT,
+    checked_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS git_commits_cache (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    hash TEXT NOT NULL,
+    short_hash TEXT NOT NULL,
+    author TEXT NOT NULL,
+    committed_at TEXT NOT NULL,
+    day_key TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    additions INTEGER NOT NULL DEFAULT 0,
+    deletions INTEGER NOT NULL DEFAULT 0,
+    files_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (project_id, hash)
+);
+CREATE INDEX IF NOT EXISTS idx_commits_day ON git_commits_cache(day_key);
+CREATE INDEX IF NOT EXISTS idx_commits_time ON git_commits_cache(committed_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_sessions (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    parent_session_id TEXT,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    searchable_body TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    normalized_cwd TEXT NOT NULL DEFAULT '',
+    git_branch TEXT,
+    model TEXT,
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    token_input INTEGER NOT NULL DEFAULT 0,
+    token_cache_read INTEGER NOT NULL DEFAULT 0,
+    token_cache_write INTEGER NOT NULL DEFAULT 0,
+    token_output INTEGER NOT NULL DEFAULT 0,
+    modified_files_json TEXT NOT NULL DEFAULT '[]',
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    day_key TEXT NOT NULL,
+    raw_file_path TEXT NOT NULL,
+    origin_machine_id TEXT NOT NULL DEFAULT '',
+    origin_machine_name TEXT NOT NULL DEFAULT '',
+    dialogue_blob_key TEXT,
+    dialogue_content_hash TEXT,
+    UNIQUE(source, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_project ON ai_sessions(project_id, ended_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_day ON ai_sessions(day_key);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent ON ai_sessions(parent_session_id);
+
+CREATE TABLE IF NOT EXISTS ai_session_dialogues (
+    session_id TEXT PRIMARY KEY REFERENCES ai_sessions(id) ON DELETE CASCADE,
+    content_hash TEXT NOT NULL,
+    messages_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS synced_dialogue_cursors (
+    session_id TEXT PRIMARY KEY REFERENCES ai_sessions(id) ON DELETE CASCADE,
+    file_mtime_ms INTEGER NOT NULL,
+    file_size INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    blob_key TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS ai_session_fts USING fts5(
+    session_id UNINDEXED,
+    title,
+    summary,
+    body,
+    cwd,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS session_commit_links (
+    session_id TEXT NOT NULL REFERENCES ai_sessions(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    commit_hash TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.5,
+    reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_id, project_id, commit_hash)
+);
+
+CREATE TABLE IF NOT EXISTS scan_cursors (
+    file_path TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    mtime_ms INTEGER NOT NULL,
+    file_size INTEGER NOT NULL,
+    scanned_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gh_issues_cache (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    milestone TEXT,
+    comments_count INTEGER NOT NULL DEFAULT 0,
+    html_url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT,
+    closed_day_key TEXT,
+    PRIMARY KEY (project_id, number)
+);
+CREATE INDEX IF NOT EXISTS idx_issues_state ON gh_issues_cache(state, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS gh_prs_cache (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL,
+    draft INTEGER NOT NULL DEFAULT 0,
+    author TEXT NOT NULL DEFAULT '',
+    head_branch TEXT NOT NULL DEFAULT '',
+    base_branch TEXT NOT NULL DEFAULT '',
+    head_sha TEXT NOT NULL DEFAULT '',
+    additions INTEGER NOT NULL DEFAULT 0,
+    deletions INTEGER NOT NULL DEFAULT 0,
+    changed_files INTEGER NOT NULL DEFAULT 0,
+    mergeable_state TEXT,
+    ci_status TEXT NOT NULL DEFAULT 'unknown',
+    checks_json TEXT NOT NULL DEFAULT '[]',
+    html_url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    merged_at TEXT,
+    merged_day_key TEXT,
+    PRIMARY KEY (project_id, number)
+);
+CREATE INDEX IF NOT EXISTS idx_prs_state ON gh_prs_cache(state, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS gh_milestones_cache (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    state TEXT NOT NULL,
+    open_issues INTEGER NOT NULL DEFAULT 0,
+    closed_issues INTEGER NOT NULL DEFAULT 0,
+    due_on TEXT,
+    PRIMARY KEY (project_id, number)
+);
+
+CREATE TABLE IF NOT EXISTS gh_releases_cache (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    tag_name TEXT NOT NULL,
+    name TEXT NOT NULL,
+    published_at TEXT NOT NULL,
+    html_url TEXT NOT NULL,
+    PRIMARY KEY (project_id, tag_name)
+);
+
+CREATE TABLE IF NOT EXISTS http_etags (
+    url TEXT PRIMARY KEY,
+    etag TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dev_notes (
+    id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL DEFAULT 'note',
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    linked_issue_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checklist_items (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"#;
+
+pub fn normalize_path_key(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = s.strip_prefix("file:///") {
+        let decoded = url::Url::parse(&s)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| percent_decode_basic(rest));
+        s = decoded;
+    } else if let Some(rest) = s.strip_prefix("file://") {
+        s = percent_decode_basic(rest);
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    s = s.replace('\\', "/");
+    while s.ends_with('/') && s.len() > 3 {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+fn percent_decode_basic(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub fn path_leaf_name(raw: &str) -> String {
+    let norm = normalize_path_key(raw);
+    norm.rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn day_key_from_iso(iso: &str) -> String {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
+        return dt.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    }
+    if iso.len() >= 10 {
+        let prefix = &iso[..10];
+        if NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok() {
+            return prefix.to_string();
+        }
+    }
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+pub fn make_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        format!("proj-{}", &Uuid::new_v4().simple().to_string()[..8])
+    } else {
+        out
+    }
+}
+
+pub fn user_home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(p) = std::env::var("USERPROFILE") {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(p) = std::env::var("HOME") {
+        return PathBuf::from(p);
+    }
+    PathBuf::from(".")
+}
+
+fn detect_default_scan_roots(root_dir: &Path) -> Vec<String> {
+    let mut roots = Vec::new();
+    if let Some(parent) = root_dir.parent() {
+        let mut git_siblings = 0;
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten().take(40) {
+                if entry.path().join(".git").exists() {
+                    git_siblings += 1;
+                }
+            }
+        }
+        if git_siblings >= 2 {
+            roots.push(parent.to_string_lossy().to_string());
+        }
+    }
+    roots
+}
+
+fn load_or_create_machine_id(root_dir: &Path) -> Result<String> {
+    let p = root_dir.join(".private").join("machine_id");
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(existing) = fs::read_to_string(&p) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let id = Uuid::new_v4().to_string();
+    fs::write(&p, &id)?;
+    Ok(id)
+}
+
+const SESSION_INDEX_SCHEMA_VERSION: i32 = 3;
+
+fn migrate_schema(conn: &Connection, machine_id: &str, default_dev_name: &str) -> Result<()> {
+    let mut existing_cols = BTreeSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(ai_sessions)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in rows.flatten() {
+            existing_cols.insert(col);
+        }
+    }
+    if !existing_cols.contains("token_cache_read") {
+        conn.execute(
+            "ALTER TABLE ai_sessions ADD COLUMN token_cache_read INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("token_cache_write") {
+        conn.execute(
+            "ALTER TABLE ai_sessions ADD COLUMN token_cache_write INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("origin_machine_id") {
+        conn.execute(
+            "ALTER TABLE ai_sessions ADD COLUMN origin_machine_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("origin_machine_name") {
+        conn.execute(
+            "ALTER TABLE ai_sessions ADD COLUMN origin_machine_name TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("dialogue_blob_key") {
+        conn.execute("ALTER TABLE ai_sessions ADD COLUMN dialogue_blob_key TEXT", [])?;
+    }
+    if !existing_cols.contains("dialogue_content_hash") {
+        conn.execute(
+            "ALTER TABLE ai_sessions ADD COLUMN dialogue_content_hash TEXT",
+            [],
+        )?;
+    }
+
+    // Backfill origin_machine_id / origin_machine_name on existing local rows without forcing a rescan
+    let _ = conn.execute(
+        "UPDATE ai_sessions
+         SET origin_machine_id = ?1,
+             origin_machine_name = CASE WHEN trim(origin_machine_name) = '' THEN ?2 ELSE origin_machine_name END
+         WHERE trim(origin_machine_id) = ''",
+        params![machine_id, default_dev_name],
+    );
+
+    let current_ver: i32 = conn
+        .query_row(
+            "SELECT value FROM kv_settings WHERE key = 'session_index_schema_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+
+    if current_ver < SESSION_INDEX_SCHEMA_VERSION {
+        let _ = conn.execute("DELETE FROM scan_cursors", []);
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings(key, value, updated_at)
+             VALUES('session_index_schema_version', ?1, ?2)",
+            params![SESSION_INDEX_SCHEMA_VERSION.to_string(), now],
+        )?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn open(root_dir: PathBuf) -> Result<Self> {
+        let app_dir = root_dir.join(".private").join("app");
+        fs::create_dir_all(&app_dir).context("创建 .private/app 目录失败")?;
+        let db_path = app_dir.join("keepflow.sqlite");
+        let machine_id = load_or_create_machine_id(&root_dir)?;
+        let conn = Connection::open(&db_path).context("打开 keepflow.sqlite 失败")?;
+        conn.execute_batch(SCHEMA_SQL)
+            .context("初始化 keepflow.sqlite 表结构失败")?;
+        let dev_name = default_device_name();
+        migrate_schema(&conn, &machine_id, &dev_name).context("迁移 keepflow.sqlite 表结构失败")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            db_path,
+            root_dir,
+            machine_id,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn open_in_dir(root_dir: PathBuf) -> Result<Self> {
+        Self::open(root_dir)
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.db_path.clone()
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn checkpoint_and_read_bytes(&self) -> Result<Vec<u8>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        fs::read(&self.db_path).map_err(|e| format!("读取数据库失败: {e}"))
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(json_str) = raw {
+            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&json_str) {
+                return Ok(parsed);
+            }
+        }
+        let home = user_home_dir();
+        Ok(AppSettings {
+            scan_roots: detect_default_scan_roots(&self.root_dir),
+            claude_dir: home.join(".claude").to_string_lossy().to_string(),
+            codex_dir: home.join(".codex").to_string_lossy().to_string(),
+            antigravity_dir: home
+                .join(".gemini")
+                .join("antigravity")
+                .to_string_lossy()
+                .to_string(),
+            preferred_editor: "code".to_string(),
+            preferred_terminal: "wt".to_string(),
+            stale_days_threshold: 14,
+            device_name: default_device_name(),
+            sync_ai_sessions: true,
+        })
+    }
+
+    pub fn current_device_name(&self) -> String {
+        self.get_settings()
+            .ok()
+            .map(|s| s.device_name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(default_device_name)
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        let clean_dev = if settings.device_name.trim().is_empty() {
+            default_device_name()
+        } else {
+            settings.device_name.trim().to_string()
+        };
+        let mut normalized = settings.clone();
+        normalized.device_name = clean_dev.clone();
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let val = serde_json::to_string(&normalized)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings(key, value, updated_at) VALUES('app_settings', ?1, ?2)",
+            params![val, now],
+        )?;
+        let _ = conn.execute(
+            "UPDATE ai_sessions SET origin_machine_name = ?1 WHERE origin_machine_id = ?2",
+            params![clean_dev, self.machine_id],
+        );
+        Ok(())
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings(key, value, updated_at) VALUES(?1, ?2, ?3)",
+            params![key, value, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row("SELECT value FROM kv_settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn upsert_project(&self, input: UpsertProjectInput) -> Result<ProjectRecord> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let existing_id = if let Some(ref id) = input.id {
+            Some(id.clone())
+        } else if let Some(ref repo) = input.github_repo {
+            let trimmed = repo.trim();
+            if !trimmed.is_empty() {
+                conn.query_row(
+                    "SELECT id FROM projects WHERE lower(github_repo) = lower(?1)",
+                    [trimmed],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            } else {
+                None
+            }
+        } else if let Some(ref lp) = input.local_path {
+            let norm = normalize_path_key(lp);
+            if !norm.is_empty() {
+                conn.query_row(
+                    "SELECT project_id FROM project_path_bindings WHERE machine_id = ?1 AND normalized_path = ?2",
+                    params![self.machine_id, norm],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let project_id = if let Some(id) = existing_id {
+            let clean_repo = input
+                .github_repo
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            conn.execute(
+                "UPDATE projects SET
+                    name = ?2,
+                    description = COALESCE(?3, description),
+                    group_name = COALESCE(?4, group_name),
+                    lifecycle_status = COALESCE(?5, lifecycle_status),
+                    github_repo = COALESCE(?6, github_repo),
+                    progress_mode = COALESCE(?7, progress_mode),
+                    progress_value = COALESCE(?8, progress_value),
+                    pinned = COALESCE(?9, pinned),
+                    updated_at = ?10
+                 WHERE id = ?1",
+                params![
+                    id,
+                    input.name.trim(),
+                    input.description.as_deref(),
+                    input.group_name.as_deref(),
+                    input.lifecycle_status.as_deref(),
+                    clean_repo.as_deref(),
+                    input.progress_mode.as_deref(),
+                    input.progress_value,
+                    input.pinned.map(|b| if b { 1 } else { 0 }),
+                    now
+                ],
+            )?;
+            id
+        } else {
+            let id = Uuid::new_v4().to_string();
+            let base_slug = make_slug(&input.name);
+            let mut slug = base_slug.clone();
+            let mut suffix = 2;
+            while conn
+                .query_row("SELECT 1 FROM projects WHERE slug = ?1", [&slug], |_| Ok(()))
+                .optional()?
+                .is_some()
+            {
+                slug = format!("{base_slug}-{suffix}");
+                suffix += 1;
+            }
+            let clean_repo = input
+                .github_repo
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            conn.execute(
+                "INSERT INTO projects(
+                    id, slug, name, description, group_name, lifecycle_status,
+                    github_repo, progress_mode, progress_value, pinned, created_at, updated_at
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                params![
+                    id,
+                    slug,
+                    input.name.trim(),
+                    input.description.as_deref().unwrap_or(""),
+                    input.group_name.as_deref().unwrap_or("默认分组"),
+                    input.lifecycle_status.as_deref().unwrap_or("active"),
+                    clean_repo.as_deref(),
+                    input.progress_mode.as_deref().unwrap_or("auto"),
+                    input.progress_value.unwrap_or(0).clamp(0, 100),
+                    if input.pinned.unwrap_or(false) { 1 } else { 0 },
+                    now
+                ],
+            )?;
+            id
+        };
+
+        if let Some(lp) = input.local_path {
+            let trimmed = lp.trim();
+            if !trimmed.is_empty() {
+                let norm = normalize_path_key(trimmed);
+                conn.execute(
+                    "UPDATE project_path_bindings SET is_primary = 0 WHERE project_id = ?1 AND machine_id = ?2",
+                    params![project_id, self.machine_id],
+                )?;
+                conn.execute(
+                    "INSERT INTO project_path_bindings(id, project_id, machine_id, local_path, normalized_path, is_primary, is_alias)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 1, 0)
+                     ON CONFLICT(project_id, machine_id, normalized_path)
+                     DO UPDATE SET local_path = excluded.local_path, is_primary = 1, is_alias = 0",
+                    params![Uuid::new_v4().to_string(), project_id, self.machine_id, trimmed, norm],
+                )?;
+            }
+        }
+
+        if let Some(aliases) = input.alias_paths {
+            conn.execute(
+                "DELETE FROM project_path_bindings WHERE project_id = ?1 AND machine_id = ?2 AND is_alias = 1",
+                params![project_id, self.machine_id],
+            )?;
+            for raw_alias in aliases {
+                let trimmed = raw_alias.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let norm = normalize_path_key(trimmed);
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO project_path_bindings(id, project_id, machine_id, local_path, normalized_path, is_primary, is_alias)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 0, 1)",
+                    params![Uuid::new_v4().to_string(), project_id, self.machine_id, trimmed, norm],
+                );
+            }
+        }
+
+        read_project_by_id(&conn, &project_id)?
+            .ok_or_else(|| anyhow::anyhow!("项目写入后读取失败"))
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM projects WHERE id = ?1", [project_id])?;
+        Ok(())
+    }
+
+    pub fn get_project(&self, project_id: &str) -> Result<Option<ProjectRecord>> {
+        let conn = self.conn.lock().unwrap();
+        read_project_by_id(&conn, project_id)
+    }
+
+    pub fn list_projects_with_paths(&self) -> Result<Vec<(ProjectRecord, Option<String>, Vec<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let projects = read_all_projects(&conn)?;
+        let mut out = Vec::with_capacity(projects.len());
+        for p in projects {
+            let (primary, aliases) = read_bindings_for_project(&conn, &p.id, &self.machine_id)?;
+            out.push((p, primary, aliases));
+        }
+        Ok(out)
+    }
+
+    pub fn update_project_github_meta(
+        &self,
+        project_id: &str,
+        description: Option<&str>,
+        default_branch: Option<&str>,
+        is_private: bool,
+        stars: i32,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE projects SET
+                description = CASE WHEN trim(description) = '' AND ?2 IS NOT NULL THEN ?2 ELSE description END,
+                default_branch = COALESCE(?3, default_branch),
+                is_private = ?4,
+                stars = ?5
+             WHERE id = ?1",
+            params![
+                project_id,
+                description,
+                default_branch,
+                if is_private { 1 } else { 0 },
+                stars
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_git_status(&self, snap: &GitStatusSnapshot) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let dirty_json = serde_json::to_string(&snap.dirty_files)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO git_status_snapshot(
+                project_id, branch, ahead, behind, staged_count, modified_count,
+                untracked_count, stash_count, dirty_files_json,
+                last_commit_hash, last_commit_subject, last_commit_at, checked_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                snap.project_id,
+                snap.branch,
+                snap.ahead,
+                snap.behind,
+                snap.staged_count,
+                snap.modified_count,
+                snap.untracked_count,
+                snap.stash_count,
+                dirty_json,
+                snap.last_commit_hash,
+                snap.last_commit_subject,
+                snap.last_commit_at,
+                snap.checked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_git_commits(&self, commits: &[GitCommitRecord]) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO git_commits_cache(
+                    project_id, hash, short_hash, author, committed_at, day_key,
+                    subject, additions, deletions, files_json
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            )?;
+            for c in commits {
+                let day_key = day_key_from_iso(&c.committed_at);
+                let files_json = serde_json::to_string(&c.files)?;
+                stmt.execute(params![
+                    c.project_id,
+                    c.hash,
+                    c.short_hash,
+                    c.author,
+                    c.committed_at,
+                    day_key,
+                    c.subject,
+                    c.additions,
+                    c.deletions,
+                    files_json,
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn get_scan_cursor(&self, file_path: &str) -> Result<Option<(i64, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT mtime_ms, file_size FROM scan_cursors WHERE file_path = ?1",
+            [file_path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_scan_cursor(
+        &self,
+        file_path: &str,
+        source: &str,
+        mtime_ms: i64,
+        file_size: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR REPLACE INTO scan_cursors(file_path, source, mtime_ms, file_size, scanned_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![file_path, source, mtime_ms, file_size, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_scan_cursors(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM scan_cursors", [])?;
+        Ok(())
+    }
+
+    /// Resolve a session cwd/workspace path to a known project_id using:
+    /// 1) exact or subpath match on primary/alias bindings
+    /// 2) unique repo folder-name match (handles drive migrations like D:\github\KeepWise -> P:\github\KeepWise)
+    pub fn build_path_matcher(&self) -> Result<PathMatcher> {
+        let conn = self.conn.lock().unwrap();
+        let mut bindings = Vec::new();
+        let mut stmt = conn.prepare(
+            "SELECT b.project_id, b.normalized_path, p.name, p.github_repo
+             FROM project_path_bindings b
+             JOIN projects p ON p.id = b.project_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            bindings.push(row?);
+        }
+        let projects = read_all_projects(&conn)?;
+        Ok(PathMatcher::new(bindings, projects))
+    }
+
+    pub fn upsert_ai_session(
+        &self,
+        session: &AiSessionSummary,
+        searchable_body: &str,
+    ) -> Result<()> {
+        let default_dev = self.current_device_name();
+        let origin_mid = if session.origin_machine_id.trim().is_empty() {
+            self.machine_id.as_str()
+        } else {
+            session.origin_machine_id.trim()
+        };
+        let origin_mname = if session.origin_machine_name.trim().is_empty() {
+            default_dev.as_str()
+        } else {
+            session.origin_machine_name.trim()
+        };
+
+        let conn = self.conn.lock().unwrap();
+        let norm_cwd = normalize_path_key(&session.cwd);
+        let day_key = day_key_from_iso(&session.ended_at);
+        let files_json = serde_json::to_string(&session.modified_files)?;
+        let artifacts_json = serde_json::to_string(&session.artifacts)?;
+
+        conn.execute(
+            "INSERT INTO ai_sessions(
+                id, source, external_id, project_id, parent_session_id,
+                title, summary, searchable_body, cwd, normalized_cwd,
+                git_branch, model, turn_count, token_input, token_cache_read,
+                token_cache_write, token_output,
+                modified_files_json, artifacts_json, started_at, ended_at, day_key, raw_file_path,
+                origin_machine_id, origin_machine_name
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
+             ON CONFLICT(source, external_id) DO UPDATE SET
+                project_id = COALESCE(excluded.project_id, ai_sessions.project_id),
+                parent_session_id = excluded.parent_session_id,
+                title = excluded.title,
+                summary = excluded.summary,
+                searchable_body = excluded.searchable_body,
+                cwd = excluded.cwd,
+                normalized_cwd = excluded.normalized_cwd,
+                git_branch = COALESCE(excluded.git_branch, ai_sessions.git_branch),
+                model = COALESCE(excluded.model, ai_sessions.model),
+                turn_count = excluded.turn_count,
+                token_input = excluded.token_input,
+                token_cache_read = excluded.token_cache_read,
+                token_cache_write = excluded.token_cache_write,
+                token_output = excluded.token_output,
+                modified_files_json = excluded.modified_files_json,
+                artifacts_json = excluded.artifacts_json,
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at,
+                day_key = excluded.day_key,
+                raw_file_path = excluded.raw_file_path,
+                origin_machine_id = CASE WHEN trim(ai_sessions.origin_machine_id) = '' THEN excluded.origin_machine_id ELSE ai_sessions.origin_machine_id END,
+                origin_machine_name = CASE WHEN trim(ai_sessions.origin_machine_name) = '' OR ai_sessions.origin_machine_id = excluded.origin_machine_id THEN excluded.origin_machine_name ELSE ai_sessions.origin_machine_name END",
+            params![
+                session.id,
+                session.source,
+                session.external_id,
+                session.project_id,
+                session.parent_session_id,
+                session.title,
+                session.summary,
+                searchable_body,
+                session.cwd,
+                norm_cwd,
+                session.git_branch,
+                session.model,
+                session.turn_count,
+                session.token_input,
+                session.token_cache_read,
+                session.token_cache_write,
+                session.token_output,
+                files_json,
+                artifacts_json,
+                session.started_at,
+                session.ended_at,
+                day_key,
+                session.raw_file_path,
+                origin_mid,
+                origin_mname,
+            ],
+        )?;
+
+        let actual_id: String = conn.query_row(
+            "SELECT id FROM ai_sessions WHERE source = ?1 AND external_id = ?2",
+            params![session.source, session.external_id],
+            |r| r.get(0),
+        )?;
+
+        conn.execute(
+            "DELETE FROM ai_session_fts WHERE session_id = ?1",
+            [&actual_id],
+        )?;
+        conn.execute(
+            "INSERT INTO ai_session_fts(session_id, title, summary, body, cwd) VALUES(?1,?2,?3,?4,?5)",
+            params![actual_id, session.title, session.summary, searchable_body, session.cwd],
+        )?;
+        Ok(())
+    }
+
+    pub fn rebind_unmatched_sessions(&self) -> Result<usize> {
+        let matcher = self.build_path_matcher()?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, cwd, project_id, modified_files_json FROM ai_sessions",
+        )?;
+        let rows: Vec<(String, String, Option<String>, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+
+        let mut updated = 0usize;
+        for (sid, cwd, current_pid, files_json) in rows {
+            let resolved = matcher.resolve(&cwd, None);
+            let effective_pid = resolved.as_deref().or(current_pid.as_deref());
+            let roots = matcher.project_roots_for(effective_pid, &cwd);
+            let orig_files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            let filtered = filter_files_in_project(orig_files.clone(), &roots);
+            let files_changed = filtered != orig_files;
+            let pid_changed = resolved.is_some() && current_pid.as_deref() != resolved.as_deref();
+
+            if pid_changed || files_changed {
+                let new_pid = if pid_changed {
+                    resolved.as_deref()
+                } else {
+                    current_pid.as_deref()
+                };
+                let new_files_json = serde_json::to_string(&filtered)?;
+                conn.execute(
+                    "UPDATE ai_sessions SET project_id = ?1, modified_files_json = ?2 WHERE id = ?3",
+                    params![new_pid, new_files_json, sid],
+                )?;
+                if pid_changed {
+                    updated += 1;
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    pub fn rebuild_session_commit_links(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut sessions = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, started_at, ended_at, modified_files_json
+                 FROM ai_sessions
+                 WHERE project_id IS NOT NULL AND parent_session_id IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            for r in rows {
+                sessions.push(r?);
+            }
+        }
+
+        let mut commits_by_project: HashMap<String, Vec<(String, i64, BTreeSet<String>)>> =
+            HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, hash, committed_at, files_json FROM git_commits_cache",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (pid, hash, committed_at, files_json) = row?;
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&committed_at) {
+                    let files: Vec<String> =
+                        serde_json::from_str(&files_json).unwrap_or_default();
+                    let set: BTreeSet<String> =
+                        files.into_iter().map(|f| path_leaf_name(&f)).collect();
+                    commits_by_project
+                        .entry(pid)
+                        .or_default()
+                        .push((hash, dt.timestamp(), set));
+                }
+            }
+        }
+
+        let mut created = 0usize;
+        for (sid, pid, started_at, ended_at, files_json) in sessions {
+            let Some(project_commits) = commits_by_project.get(&pid) else {
+                continue;
+            };
+            let start_ts = DateTime::parse_from_rfc3339(&started_at)
+                .map(|d| d.timestamp())
+                .unwrap_or(0);
+            let end_ts = DateTime::parse_from_rfc3339(&ended_at)
+                .map(|d| d.timestamp())
+                .unwrap_or(start_ts);
+            if start_ts == 0 {
+                continue;
+            }
+            let s_files: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&files_json)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| path_leaf_name(&f))
+                .filter(|f| !f.is_empty())
+                .collect();
+
+            for (hash, cts, c_files) in project_commits {
+                if *cts >= start_ts - 600 && *cts <= end_ts + 2700 {
+                    let overlap = s_files.intersection(c_files).count();
+                    let (conf, reason) = if overlap > 0 {
+                        (0.92, format!("时间窗口 + 共同修改 {overlap} 个文件"))
+                    } else {
+                        (0.65, "同项目会话时间窗口匹配".to_string())
+                    };
+                    conn.execute(
+                        "INSERT OR REPLACE INTO session_commit_links(session_id, project_id, commit_hash, confidence, reason)
+                         VALUES(?1, ?2, ?3, ?4, ?5)",
+                        params![sid, pid, hash, conf, reason],
+                    )?;
+                    created += 1;
+                }
+            }
+        }
+        Ok(created)
+    }
+
+    pub fn get_etag(&self, url: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT etag FROM http_etags WHERE url = ?1", [url], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_etag(&self, url: &str, etag: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR REPLACE INTO http_etags(url, etag, updated_at) VALUES(?1, ?2, ?3)",
+            params![url, etag, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_project_issues(&self, project_id: &str, issues: &[GhIssueRecord]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM gh_issues_cache WHERE project_id = ?1",
+            [project_id],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO gh_issues_cache(
+                    project_id, number, title, body, state, author, labels_json,
+                    milestone, comments_count, html_url, created_at, updated_at,
+                    closed_at, closed_day_key
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            )?;
+            for i in issues {
+                let labels_json = serde_json::to_string(&i.labels)?;
+                let closed_day = i.closed_at.as_deref().map(day_key_from_iso);
+                stmt.execute(params![
+                    project_id,
+                    i.number,
+                    i.title,
+                    i.body,
+                    i.state,
+                    i.author,
+                    labels_json,
+                    i.milestone,
+                    i.comments_count,
+                    i.html_url,
+                    i.created_at,
+                    i.updated_at,
+                    i.closed_at,
+                    closed_day,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_single_issue(&self, issue: &GhIssueRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let labels_json = serde_json::to_string(&issue.labels)?;
+        let closed_day = issue.closed_at.as_deref().map(day_key_from_iso);
+        conn.execute(
+            "INSERT OR REPLACE INTO gh_issues_cache(
+                project_id, number, title, body, state, author, labels_json,
+                milestone, comments_count, html_url, created_at, updated_at,
+                closed_at, closed_day_key
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                issue.project_id,
+                issue.number,
+                issue.title,
+                issue.body,
+                issue.state,
+                issue.author,
+                labels_json,
+                issue.milestone,
+                issue.comments_count,
+                issue.html_url,
+                issue.created_at,
+                issue.updated_at,
+                issue.closed_at,
+                closed_day,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_project_prs(&self, project_id: &str, prs: &[GhPrRecord]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM gh_prs_cache WHERE project_id = ?1", [project_id])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO gh_prs_cache(
+                    project_id, number, title, body, state, draft, author,
+                    head_branch, base_branch, head_sha, additions, deletions,
+                    changed_files, mergeable_state, ci_status, checks_json,
+                    html_url, created_at, updated_at, merged_at, merged_day_key
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+            )?;
+            for pr in prs {
+                let checks_json = serde_json::to_string(&pr.checks)?;
+                let merged_day = pr.merged_at.as_deref().map(day_key_from_iso);
+                stmt.execute(params![
+                    project_id,
+                    pr.number,
+                    pr.title,
+                    pr.body,
+                    pr.state,
+                    if pr.draft { 1 } else { 0 },
+                    pr.author,
+                    pr.head_branch,
+                    pr.base_branch,
+                    pr.head_sha,
+                    pr.additions,
+                    pr.deletions,
+                    pr.changed_files,
+                    pr.mergeable_state,
+                    pr.ci_status,
+                    checks_json,
+                    pr.html_url,
+                    pr.created_at,
+                    pr.updated_at,
+                    pr.merged_at,
+                    merged_day,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_project_milestones(
+        &self,
+        project_id: &str,
+        milestones: &[GhMilestoneRecord],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM gh_milestones_cache WHERE project_id = ?1",
+            [project_id],
+        )?;
+        for m in milestones {
+            tx.execute(
+                "INSERT INTO gh_milestones_cache(project_id, number, title, state, open_issues, closed_issues, due_on)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![project_id, m.number, m.title, m.state, m.open_issues, m.closed_issues, m.due_on],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_project_releases(
+        &self,
+        project_id: &str,
+        releases: &[GhReleaseRecord],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM gh_releases_cache WHERE project_id = ?1",
+            [project_id],
+        )?;
+        for r in releases {
+            tx.execute(
+                "INSERT INTO gh_releases_cache(project_id, tag_name, name, published_at, html_url)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![project_id, r.tag_name, r.name, r.published_at, r.html_url],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_checklist_item(
+        &self,
+        project_id: &str,
+        item_id: Option<String>,
+        text: String,
+        done: bool,
+    ) -> Result<ChecklistItem> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let id = item_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let sort_order: i32 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM checklist_items WHERE project_id = ?1",
+                [project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        conn.execute(
+            "INSERT INTO checklist_items(id, project_id, text, done, sort_order, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                text = excluded.text,
+                done = excluded.done,
+                updated_at = excluded.updated_at",
+            params![id, project_id, text.trim(), if done { 1 } else { 0 }, sort_order, now],
+        )?;
+        Ok(ChecklistItem {
+            id,
+            project_id: project_id.to_string(),
+            text: text.trim().to_string(),
+            done,
+            sort_order,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_checklist_item(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM checklist_items WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn upsert_dev_note(&self, input: UpsertNoteInput) -> Result<DevNoteRecord> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let tags_json = serde_json::to_string(&input.tags)?;
+        conn.execute(
+            "INSERT INTO dev_notes(id, project_id, kind, title, content, tags_json, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                project_id = excluded.project_id,
+                kind = excluded.kind,
+                title = excluded.title,
+                content = excluded.content,
+                tags_json = excluded.tags_json,
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                input.project_id,
+                input.kind,
+                input.title.trim(),
+                input.content.trim(),
+                tags_json,
+                now,
+            ],
+        )?;
+        read_note_by_id(&conn, &id)?.ok_or_else(|| anyhow::anyhow!("保存手记后读取失败"))
+    }
+
+    pub fn link_note_to_issue(&self, note_id: &str, issue_url: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE dev_notes SET linked_issue_url = ?2, updated_at = ?3 WHERE id = ?1",
+            params![note_id, issue_url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_dev_note(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM dev_notes WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn list_dev_notes(&self, project_id: Option<&str>, limit: i32) -> Result<Vec<DevNoteRecord>> {
+        let conn = self.conn.lock().unwrap();
+        read_dev_notes(&conn, project_id, limit)
+    }
+
+    pub fn list_project_cards(&self) -> Result<Vec<ProjectCardView>> {
+        let conn = self.conn.lock().unwrap();
+        build_all_project_cards(&conn, &self.machine_id)
+    }
+
+    pub fn search_sessions(
+        &self,
+        query: Option<&str>,
+        source: Option<&str>,
+        project_id: Option<&str>,
+        limit: i32,
+    ) -> Result<Vec<AiSessionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let lim = limit.clamp(1, 300);
+        let trimmed_q = query.unwrap_or("").trim();
+
+        let mut ids_filter: Option<Vec<String>> = None;
+        if !trimmed_q.is_empty() {
+            let fts_query = build_fts_query(trimmed_q);
+            let mut matched = Vec::new();
+            if !fts_query.is_empty() {
+                let mut stmt = conn.prepare(
+                    "SELECT session_id FROM ai_session_fts WHERE ai_session_fts MATCH ?1 LIMIT 200",
+                )?;
+                if let Ok(rows) = stmt.query_map([&fts_query], |r| r.get::<_, String>(0)) {
+                    for id in rows.flatten() {
+                        matched.push(id);
+                    }
+                };
+            }
+            if matched.is_empty() {
+                // Fallback LIKE match for partial CJK / symbols
+                let like = format!("%{trimmed_q}%");
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM ai_sessions
+                     WHERE title LIKE ?1 OR summary LIKE ?1 OR searchable_body LIKE ?1 OR cwd LIKE ?1
+                     ORDER BY ended_at DESC LIMIT 200",
+                )?;
+                let rows = stmt.query_map([&like], |r| r.get::<_, String>(0))?;
+                for id in rows.flatten() {
+                    matched.push(id);
+                }
+            }
+            if matched.is_empty() {
+                return Ok(Vec::new());
+            }
+            ids_filter = Some(matched);
+        }
+
+        let mut sql = String::from(
+            "SELECT s.id, s.source, s.external_id, s.project_id, p.name, s.parent_session_id,
+                    s.title, s.summary, s.cwd, s.git_branch, s.model, s.turn_count,
+                    s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
+                    s.modified_files_json, s.artifacts_json,
+                    s.started_at, s.ended_at, s.raw_file_path,
+                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+             FROM ai_sessions s
+             LEFT JOIN projects p ON p.id = s.project_id
+             WHERE s.parent_session_id IS NULL",
+        );
+
+        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(src) = source.filter(|s| !s.is_empty() && *s != "all") {
+            sql.push_str(" AND s.source = ?");
+            params_vec.push(rusqlite::types::Value::Text(src.to_string()));
+        }
+        if let Some(pid) = project_id.filter(|s| !s.is_empty() && *s != "all") {
+            if pid == "__unmatched__" {
+                sql.push_str(" AND s.project_id IS NULL");
+            } else {
+                sql.push_str(" AND s.project_id = ?");
+                params_vec.push(rusqlite::types::Value::Text(pid.to_string()));
+            }
+        }
+        if let Some(ref ids) = ids_filter {
+            let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            sql.push_str(&format!(" AND s.id IN ({placeholders})"));
+            for id in ids {
+                params_vec.push(rusqlite::types::Value::Text(id.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY s.ended_at DESC LIMIT ?");
+        params_vec.push(rusqlite::types::Value::Integer(lim as i64));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), map_session_row)?;
+        let mut sessions: Vec<AiSessionSummary> = rows.collect::<std::result::Result<_, _>>()?;
+        enrich_session_counts_and_links(&conn, &mut sessions)?;
+        Ok(sessions)
+    }
+
+    pub fn get_session_summary(&self, session_id: &str) -> Result<Option<AiSessionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT s.id, s.source, s.external_id, s.project_id, p.name, s.parent_session_id,
+                        s.title, s.summary, s.cwd, s.git_branch, s.model, s.turn_count,
+                        s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
+                        s.modified_files_json, s.artifacts_json,
+                        s.started_at, s.ended_at, s.raw_file_path,
+                        s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+                 FROM ai_sessions s
+                 LEFT JOIN projects p ON p.id = s.project_id
+                 WHERE s.id = ?1",
+                [session_id],
+                map_session_row,
+            )
+            .optional()?;
+        let Some(mut session) = row else {
+            return Ok(None);
+        };
+        let mut vec = vec![session];
+        enrich_session_counts_and_links(&conn, &mut vec)?;
+        session = vec.remove(0);
+        Ok(Some(session))
+    }
+
+    pub fn get_session_cloud_ref(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT dialogue_blob_key, dialogue_content_hash FROM ai_sessions WHERE id = ?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn get_cached_session_dialogue(
+        &self,
+        session_id: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<Option<Vec<AiSessionMessage>>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT content_hash, messages_json FROM ai_session_dialogues WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cached_hash, json_str)) = row else {
+            return Ok(None);
+        };
+        if let Some(exp) = expected_hash.filter(|s| !s.trim().is_empty()) {
+            if cached_hash != exp {
+                return Ok(None);
+            }
+        }
+        let msgs = serde_json::from_str::<Vec<AiSessionMessage>>(&json_str).ok();
+        Ok(msgs)
+    }
+
+    pub fn save_cached_session_dialogue(
+        &self,
+        session_id: &str,
+        content_hash: &str,
+        messages: &[AiSessionMessage],
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let json_str = serde_json::to_string(messages)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO ai_session_dialogues(session_id, content_hash, messages_json, updated_at)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![session_id, content_hash, json_str, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_local_sessions_for_dialogue_sync(
+        &self,
+    ) -> Result<Vec<(AiSessionSummary, Option<(i64, i64, String, String)>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.source, s.external_id, s.project_id, p.name, s.parent_session_id,
+                    s.title, s.summary, s.cwd, s.git_branch, s.model, s.turn_count,
+                    s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
+                    s.modified_files_json, s.artifacts_json,
+                    s.started_at, s.ended_at, s.raw_file_path,
+                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key,
+                    c.file_mtime_ms, c.file_size, c.content_hash, c.blob_key
+             FROM ai_sessions s
+             LEFT JOIN projects p ON p.id = s.project_id
+             LEFT JOIN synced_dialogue_cursors c ON c.session_id = s.id
+             WHERE s.parent_session_id IS NULL AND trim(s.raw_file_path) != ''
+             ORDER BY s.ended_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let summary = map_session_row(r)?;
+            let cursor = match (
+                r.get::<_, Option<i64>>(24)?,
+                r.get::<_, Option<i64>>(25)?,
+                r.get::<_, Option<String>>(26)?,
+                r.get::<_, Option<String>>(27)?,
+            ) {
+                (Some(m), Some(sz), Some(h), Some(k)) => Some((m, sz, h, k)),
+                _ => None,
+            };
+            Ok((summary, cursor))
+        })?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn record_uploaded_dialogue(
+        &self,
+        session_id: &str,
+        mtime_ms: i64,
+        file_size: i64,
+        content_hash: &str,
+        blob_key: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE ai_sessions SET dialogue_blob_key = ?1, dialogue_content_hash = ?2 WHERE id = ?3",
+            params![blob_key, content_hash, session_id],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO synced_dialogue_cursors(session_id, file_mtime_ms, file_size, content_hash, blob_key, uploaded_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, mtime_ms, file_size, content_hash, blob_key, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_child_sessions(&self, parent_external_or_id: &str) -> Result<Vec<AiSessionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.source, s.external_id, s.project_id, p.name, s.parent_session_id,
+                    s.title, s.summary, s.cwd, s.git_branch, s.model, s.turn_count,
+                    s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
+                    s.modified_files_json, s.artifacts_json,
+                    s.started_at, s.ended_at, s.raw_file_path,
+                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+             FROM ai_sessions s
+             LEFT JOIN projects p ON p.id = s.project_id
+             WHERE s.parent_session_id = ?1
+             ORDER BY s.started_at ASC",
+        )?;
+        let rows = stmt.query_map([parent_external_or_id], map_session_row)?;
+        let mut out: Vec<AiSessionSummary> = rows.collect::<std::result::Result<_, _>>()?;
+        enrich_session_counts_and_links(&conn, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn get_linked_commit_details(&self, session_id: &str) -> Result<Vec<GitCommitRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT c.project_id, c.hash, c.short_hash, c.author, c.committed_at,
+                    c.subject, c.additions, c.deletions, c.files_json
+             FROM session_commit_links l
+             JOIN git_commits_cache c ON c.project_id = l.project_id AND c.hash = l.commit_hash
+             WHERE l.session_id = ?1
+             ORDER BY c.committed_at DESC",
+        )?;
+        let rows = stmt.query_map([session_id], map_commit_row)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn list_issues(
+        &self,
+        project_id: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<Vec<GhIssueRecord>> {
+        let conn = self.conn.lock().unwrap();
+        read_issues(&conn, project_id, state)
+    }
+
+    pub fn list_prs(&self, project_id: Option<&str>, state: Option<&str>) -> Result<Vec<GhPrRecord>> {
+        let conn = self.conn.lock().unwrap();
+        read_prs(&conn, project_id, state)
+    }
+
+    pub fn list_releases(&self) -> Result<Vec<GhReleaseRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT r.project_id, p.name, COALESCE(p.github_repo, ''), r.tag_name, r.name, r.published_at, r.html_url
+             FROM gh_releases_cache r
+             JOIN projects p ON p.id = r.project_id
+             ORDER BY r.published_at DESC LIMIT 60",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(GhReleaseRecord {
+                project_id: r.get(0)?,
+                project_name: r.get(1)?,
+                repo: r.get(2)?,
+                tag_name: r.get(3)?,
+                name: r.get(4)?,
+                published_at: r.get(5)?,
+                html_url: r.get(6)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn get_project_workspace(&self, project_id: &str) -> Result<ProjectWorkspaceDetail> {
+        let conn = self.conn.lock().unwrap();
+        let cards = build_all_project_cards(&conn, &self.machine_id)?;
+        let card = cards
+            .into_iter()
+            .find(|c| c.project.id == project_id)
+            .ok_or_else(|| anyhow::anyhow!("未找到项目: {project_id}"))?;
+
+        let checklist = read_checklist(&conn, project_id)?;
+        let recent_commits = read_project_commits(&conn, project_id, 60)?;
+        let issues = read_issues(&conn, Some(project_id), None)?;
+        let prs = read_prs(&conn, Some(project_id), None)?;
+        let milestones = read_milestones(&conn, project_id)?;
+        let notes = read_dev_notes(&conn, Some(project_id), 60)?;
+
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.source, s.external_id, s.project_id, p.name, s.parent_session_id,
+                    s.title, s.summary, s.cwd, s.git_branch, s.model, s.turn_count,
+                    s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
+                    s.modified_files_json, s.artifacts_json,
+                    s.started_at, s.ended_at, s.raw_file_path,
+                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+             FROM ai_sessions s
+             LEFT JOIN projects p ON p.id = s.project_id
+             WHERE s.project_id = ?1 AND s.parent_session_id IS NULL
+             ORDER BY s.ended_at DESC LIMIT 80",
+        )?;
+        let mut sessions: Vec<AiSessionSummary> = stmt
+            .query_map([project_id], map_session_row)?
+            .collect::<std::result::Result<_, _>>()?;
+        enrich_session_counts_and_links(&conn, &mut sessions)?;
+
+        let timeline = build_unified_timeline(
+            &recent_commits,
+            &sessions,
+            &issues,
+            &prs,
+            &notes,
+            Some(&card.project.name),
+            120,
+        );
+
+        let resume_context_markdown = build_resume_context_md(
+            &card,
+            &recent_commits,
+            &sessions,
+            &issues,
+            &prs,
+            &checklist,
+        );
+
+        Ok(ProjectWorkspaceDetail {
+            card,
+            checklist,
+            recent_commits,
+            sessions,
+            issues,
+            prs,
+            milestones,
+            notes,
+            timeline,
+            resume_context_markdown,
+        })
+    }
+
+    pub fn get_dashboard_overview(&self, github_auth: GhAuthStatus) -> Result<DashboardOverview> {
+        let settings = self.get_settings()?;
+        let conn = self.conn.lock().unwrap();
+        let cards = build_all_project_cards(&conn, &self.machine_id)?;
+
+        let total_projects = cards.len() as i32;
+        let active_projects = cards
+            .iter()
+            .filter(|c| c.project.lifecycle_status == "active")
+            .count() as i32;
+        let dirty_projects = cards
+            .iter()
+            .filter(|c| {
+                c.git
+                    .as_ref()
+                    .map(|g| g.staged_count + g.modified_count + g.untracked_count > 0)
+                    .unwrap_or(false)
+            })
+            .count() as i32;
+
+        let today = Local::now().date_naive();
+        let d7 = (today - Duration::days(6)).format("%Y-%m-%d").to_string();
+        let d365 = (today - Duration::days(364)).format("%Y-%m-%d").to_string();
+
+        // Commits per day
+        let mut commits_by_day: HashMap<String, i32> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT day_key, COUNT(1) FROM git_commits_cache WHERE day_key >= ?1 GROUP BY day_key",
+            )?;
+            let rows = stmt.query_map([&d365], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?;
+            for r in rows.flatten() {
+                commits_by_day.insert(r.0, r.1);
+            }
+        }
+
+        // Sessions per day
+        let mut sessions_by_day: HashMap<String, i32> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT day_key, COUNT(1) FROM ai_sessions
+                 WHERE parent_session_id IS NULL AND day_key >= ?1
+                 GROUP BY day_key",
+            )?;
+            let rows = stmt.query_map([&d365], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?;
+            for r in rows.flatten() {
+                sessions_by_day.insert(r.0, r.1);
+            }
+        }
+
+        // Closed issues + merged PRs per day
+        let mut closed_by_day: HashMap<String, i32> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT closed_day_key, COUNT(1) FROM gh_issues_cache
+                 WHERE closed_day_key IS NOT NULL AND closed_day_key >= ?1
+                 GROUP BY closed_day_key",
+            )?;
+            for r in stmt
+                .query_map([&d365], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .flatten()
+            {
+                *closed_by_day.entry(r.0).or_insert(0) += r.1;
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT merged_day_key, COUNT(1) FROM gh_prs_cache
+                 WHERE merged_day_key IS NOT NULL AND merged_day_key >= ?1
+                 GROUP BY merged_day_key",
+            )?;
+            for r in stmt
+                .query_map([&d365], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .flatten()
+            {
+                *closed_by_day.entry(r.0).or_insert(0) += r.1;
+            }
+        }
+
+        let mut heatmap = Vec::with_capacity(365);
+        for offset in (0..365).rev() {
+            let day = (today - Duration::days(offset)).format("%Y-%m-%d").to_string();
+            let c = *commits_by_day.get(&day).unwrap_or(&0);
+            let s = *sessions_by_day.get(&day).unwrap_or(&0);
+            let cl = *closed_by_day.get(&day).unwrap_or(&0);
+            heatmap.push(HeatmapDay {
+                date: day,
+                commits: c,
+                sessions: s,
+                closed_items: cl,
+                total_score: c + s * 2 + cl * 2,
+            });
+        }
+
+        let mut commits_sparkline_7d = Vec::with_capacity(7);
+        let mut commits_7d = 0;
+        for offset in (0..7).rev() {
+            let day = (today - Duration::days(offset)).format("%Y-%m-%d").to_string();
+            let c = *commits_by_day.get(&day).unwrap_or(&0);
+            commits_7d += c;
+            commits_sparkline_7d.push(c);
+        }
+
+        let mut sessions_by_source_7d = BTreeMap::new();
+        for src in ["claude", "codex", "antigravity"] {
+            sessions_by_source_7d.insert(src.to_string(), 0);
+        }
+        let mut sessions_7d = 0;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT source, COUNT(1) FROM ai_sessions
+                 WHERE parent_session_id IS NULL AND day_key >= ?1
+                 GROUP BY source",
+            )?;
+            for r in stmt
+                .query_map([&d7], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .flatten()
+            {
+                sessions_7d += r.1;
+                sessions_by_source_7d.insert(r.0, r.1);
+            }
+        }
+
+        let open_issues: i32 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM gh_issues_cache WHERE state = 'open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let open_prs: i32 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM gh_prs_cache WHERE state = 'open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        // Gentle attention items
+        let mut attention = Vec::new();
+        let all_open_prs = read_prs(&conn, None, Some("open"))?;
+        for pr in all_open_prs.iter().take(6) {
+            if pr.ci_status == "failure" {
+                attention.push(AttentionItem {
+                    id: format!("ci-{}-{}", pr.project_id, pr.number),
+                    kind: "ci_failed".to_string(),
+                    severity: "warn".to_string(),
+                    project_id: pr.project_id.clone(),
+                    project_name: pr.project_name.clone(),
+                    title: format!("PR #{} CI 检查未通过", pr.number),
+                    detail: pr.title.clone(),
+                });
+            } else {
+                attention.push(AttentionItem {
+                    id: format!("pr-{}-{}", pr.project_id, pr.number),
+                    kind: "open_pr".to_string(),
+                    severity: if pr.ci_status == "success" {
+                        "good".to_string()
+                    } else {
+                        "info".to_string()
+                    },
+                    project_id: pr.project_id.clone(),
+                    project_name: pr.project_name.clone(),
+                    title: format!(
+                        "PR #{} {}",
+                        pr.number,
+                        if pr.ci_status == "success" {
+                            "CI 已通过 · 等待合并"
+                        } else {
+                            "等待审阅"
+                        }
+                    ),
+                    detail: pr.title.clone(),
+                });
+            }
+        }
+
+        let now_utc = Utc::now();
+        for card in &cards {
+            if let Some(ref g) = card.git {
+                let dirty = g.staged_count + g.modified_count + g.untracked_count;
+                if dirty > 0 {
+                    attention.push(AttentionItem {
+                        id: format!("dirty-{}", card.project.id),
+                        kind: "dirty_repo".to_string(),
+                        severity: "warn".to_string(),
+                        project_id: card.project.id.clone(),
+                        project_name: card.project.name.clone(),
+                        title: format!("工作区有 {} 项未提交改动", dirty),
+                        detail: format!("分支 {}", g.branch),
+                    });
+                } else if g.ahead > 0 {
+                    attention.push(AttentionItem {
+                        id: format!("ahead-{}", card.project.id),
+                        kind: "unpushed".to_string(),
+                        severity: "info".to_string(),
+                        project_id: card.project.id.clone(),
+                        project_name: card.project.name.clone(),
+                        title: format!("领先远端 {} 个提交待推送", g.ahead),
+                        detail: format!("分支 {}", g.branch),
+                    });
+                }
+            }
+            if card.project.lifecycle_status == "active" {
+                if let Some(ref last) = card.last_activity_at {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(last) {
+                        let idle_days = (now_utc - dt.with_timezone(&Utc)).num_days();
+                        if idle_days >= settings.stale_days_threshold as i64 {
+                            attention.push(AttentionItem {
+                                id: format!("stale-{}", card.project.id),
+                                kind: "stale_project".to_string(),
+                                severity: "info".to_string(),
+                                project_id: card.project.id.clone(),
+                                project_name: card.project.name.clone(),
+                                title: format!("已安静 {} 天未推进", idle_days),
+                                detail: "可查看上次停在哪，或转为维护/搁置".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        attention.truncate(10);
+
+        // Recent global events
+        let mut recent_commits = Vec::new();
+        let mut project_names: HashMap<String, String> = cards
+            .iter()
+            .map(|c| (c.project.id.clone(), c.project.name.clone()))
+            .collect();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, hash, short_hash, author, committed_at, subject, additions, deletions, files_json
+                 FROM git_commits_cache ORDER BY committed_at DESC LIMIT 25",
+            )?;
+            for c in stmt.query_map([], map_commit_row)?.flatten() {
+                recent_commits.push(c);
+            }
+        }
+        let mut recent_sessions = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.source, s.external_id, s.project_id, p.name, s.parent_session_id,
+                        s.title, s.summary, s.cwd, s.git_branch, s.model, s.turn_count,
+                        s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
+                        s.modified_files_json, s.artifacts_json,
+                        s.started_at, s.ended_at, s.raw_file_path,
+                        s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+                 FROM ai_sessions s
+                 LEFT JOIN projects p ON p.id = s.project_id
+                 WHERE s.parent_session_id IS NULL
+                 ORDER BY s.ended_at DESC LIMIT 25",
+            )?;
+            for s in stmt.query_map([], map_session_row)?.flatten() {
+                recent_sessions.push(s);
+            }
+        }
+        let recent_notes = read_dev_notes(&conn, None, 10)?;
+        let recent_events = build_global_timeline(
+            &recent_commits,
+            &recent_sessions,
+            &recent_notes,
+            &mut project_names,
+            24,
+        );
+
+        let ai_sources = compute_source_statuses(&conn, &settings)?;
+
+        let active_7d_projects = cards
+            .iter()
+            .filter(|c| c.commits_7d > 0 || c.sessions_7d > 0)
+            .count();
+
+        let hour = Local::now().hour();
+        let greeting_prefix = match hour {
+            5..=10 => "早安",
+            11..=13 => "午安",
+            14..=17 => "下午好",
+            18..=22 => "晚上好",
+            _ => "夜深了",
+        };
+        let greeting = if total_projects == 0 {
+            format!("{greeting_prefix}，欢迎来到知脉研发书房。")
+        } else if commits_7d == 0 && sessions_7d == 0 {
+            format!("{greeting_prefix}，已归集 {total_projects} 个项目，随时可以继续推进。")
+        } else {
+            format!(
+                "{greeting_prefix}，近 7 日推进了 {active_7d_projects} 个项目，完成 {commits_7d} 次提交与 {sessions_7d} 场 AI 协作。"
+            )
+        };
+
+        let mut brief_parts = Vec::new();
+        if dirty_projects > 0 {
+            brief_parts.push(format!("{dirty_projects} 仓有未提交改动"));
+        }
+        if open_prs > 0 {
+            brief_parts.push(format!("{open_prs} 个 PR 待处理"));
+        }
+        if open_issues > 0 {
+            brief_parts.push(format!("{open_issues} 条开放 Issue"));
+        }
+        let briefing = if brief_parts.is_empty() {
+            "全部仓库工作区整洁，没有积压的 PR 或待处理告警。".to_string()
+        } else {
+            brief_parts.join(" · ")
+        };
+
+        Ok(DashboardOverview {
+            greeting,
+            briefing,
+            active_projects,
+            total_projects,
+            dirty_projects,
+            commits_7d,
+            commits_sparkline_7d,
+            sessions_7d,
+            sessions_by_source_7d,
+            open_prs,
+            open_issues,
+            heatmap,
+            attention,
+            recent_events,
+            ai_sources,
+            github_auth,
+        })
+    }
+
+    pub fn list_day_events(&self, day_key: &str) -> Result<Vec<TimelineEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let projects = read_all_projects(&conn)?;
+        let mut names: HashMap<String, String> =
+            projects.into_iter().map(|p| (p.id, p.name)).collect();
+
+        let mut commits = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, hash, short_hash, author, committed_at, subject, additions, deletions, files_json
+                 FROM git_commits_cache WHERE day_key = ?1 ORDER BY committed_at DESC",
+            )?;
+            for c in stmt.query_map([day_key], map_commit_row)?.flatten() {
+                commits.push(c);
+            }
+        }
+        let mut sessions = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.source, s.external_id, s.project_id, p.name, s.parent_session_id,
+                        s.title, s.summary, s.cwd, s.git_branch, s.model, s.turn_count,
+                        s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
+                        s.modified_files_json, s.artifacts_json,
+                        s.started_at, s.ended_at, s.raw_file_path,
+                        s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+                 FROM ai_sessions s
+                 LEFT JOIN projects p ON p.id = s.project_id
+                 WHERE s.parent_session_id IS NULL AND s.day_key = ?1
+                 ORDER BY s.ended_at DESC",
+            )?;
+            for s in stmt.query_map([day_key], map_session_row)?.flatten() {
+                sessions.push(s);
+            }
+        }
+        let notes = Vec::new();
+        Ok(build_global_timeline(&commits, &sessions, &notes, &mut names, 80))
+    }
+
+    pub fn build_review_report(&self, range_days: i32) -> Result<ReviewReport> {
+        let days = range_days.clamp(1, 365);
+        let today = Local::now().date_naive();
+        let from_date = (today - Duration::days((days - 1) as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+        let to_date = today.format("%Y-%m-%d").to_string();
+
+        let conn = self.conn.lock().unwrap();
+        let projects = read_all_projects(&conn)?;
+
+        let mut rows_map: HashMap<String, ProjectEffortRow> = projects
+            .iter()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    ProjectEffortRow {
+                        project_id: p.id.clone(),
+                        project_name: p.name.clone(),
+                        group_name: p.group_name.clone(),
+                        commits: 0,
+                        sessions: 0,
+                        claude_sessions: 0,
+                        codex_sessions: 0,
+                        antigravity_sessions: 0,
+                        closed_issues: 0,
+                        merged_prs: 0,
+                        tokens: 0,
+                        token_input: 0,
+                        token_cache_read: 0,
+                        token_cache_write: 0,
+                        token_output: 0,
+                    },
+                )
+            })
+            .collect();
+
+        let mut total_commits = 0;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, COUNT(1) FROM git_commits_cache WHERE day_key >= ?1 GROUP BY project_id",
+            )?;
+            for (pid, cnt) in stmt
+                .query_map([&from_date], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .flatten()
+            {
+                total_commits += cnt;
+                if let Some(row) = rows_map.get_mut(&pid) {
+                    row.commits = cnt;
+                }
+            }
+        }
+
+        let mut total_sessions = 0;
+        let mut total_tokens = 0i64;
+        let mut total_token_input = 0i64;
+        let mut total_token_cache_read = 0i64;
+        let mut total_token_cache_write = 0i64;
+        let mut total_token_output = 0i64;
+        let mut sessions_by_source = BTreeMap::new();
+        for s in ["claude", "codex", "antigravity"] {
+            sessions_by_source.insert(s.to_string(), 0);
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, source, COUNT(1),
+                        COALESCE(SUM(token_input), 0),
+                        COALESCE(SUM(token_cache_read), 0),
+                        COALESCE(SUM(token_cache_write), 0),
+                        COALESCE(SUM(token_output), 0)
+                 FROM ai_sessions
+                 WHERE parent_session_id IS NULL AND day_key >= ?1
+                 GROUP BY project_id, source",
+            )?;
+            for (pid_opt, src, cnt, tin, tcr, tcw, tout) in stmt
+                .query_map([&from_date], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i32>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                })?
+                .flatten()
+            {
+                let toks = tin + tout;
+                total_sessions += cnt;
+                total_tokens += toks;
+                total_token_input += tin;
+                total_token_cache_read += tcr;
+                total_token_cache_write += tcw;
+                total_token_output += tout;
+                *sessions_by_source.entry(src.clone()).or_insert(0) += cnt;
+                if let Some(pid) = pid_opt {
+                    if let Some(row) = rows_map.get_mut(&pid) {
+                        row.sessions += cnt;
+                        row.tokens += toks;
+                        row.token_input += tin;
+                        row.token_cache_read += tcr;
+                        row.token_cache_write += tcw;
+                        row.token_output += tout;
+                        match src.as_str() {
+                            "claude" => row.claude_sessions += cnt,
+                            "codex" => row.codex_sessions += cnt,
+                            "antigravity" => row.antigravity_sessions += cnt,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut total_closed_issues = 0;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, COUNT(1) FROM gh_issues_cache
+                 WHERE closed_day_key IS NOT NULL AND closed_day_key >= ?1
+                 GROUP BY project_id",
+            )?;
+            for (pid, cnt) in stmt
+                .query_map([&from_date], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .flatten()
+            {
+                total_closed_issues += cnt;
+                if let Some(row) = rows_map.get_mut(&pid) {
+                    row.closed_issues = cnt;
+                }
+            }
+        }
+
+        let mut total_merged_prs = 0;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, COUNT(1) FROM gh_prs_cache
+                 WHERE merged_day_key IS NOT NULL AND merged_day_key >= ?1
+                 GROUP BY project_id",
+            )?;
+            for (pid, cnt) in stmt
+                .query_map([&from_date], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .flatten()
+            {
+                total_merged_prs += cnt;
+                if let Some(row) = rows_map.get_mut(&pid) {
+                    row.merged_prs = cnt;
+                }
+            }
+        }
+
+        let mut project_efforts: Vec<ProjectEffortRow> = rows_map
+            .into_values()
+            .filter(|r| r.commits > 0 || r.sessions > 0 || r.closed_issues > 0 || r.merged_prs > 0)
+            .collect();
+        project_efforts.sort_by(|a, b| {
+            (b.commits + b.sessions * 2).cmp(&(a.commits + a.sessions * 2))
+        });
+
+        let notes = read_dev_notes(&conn, None, 40)?;
+        let mut md = format!(
+            "# 知脉 · 研发盘点（{from_date} ~ {to_date}）\n\n\
+             - **Git 提交**：{total_commits} 次\n\
+             - **AI 协作会话**：{total_sessions} 场（Claude {} / Codex {} / Antigravity {}）\n\
+             - **关闭 Issue / 合并 PR**：{total_closed_issues} / {total_merged_prs}\n\n\
+             ## 项目投入分布\n\n",
+            sessions_by_source.get("claude").unwrap_or(&0),
+            sessions_by_source.get("codex").unwrap_or(&0),
+            sessions_by_source.get("antigravity").unwrap_or(&0),
+        );
+        for row in &project_efforts {
+            md.push_str(&format!(
+                "- **{}**（{}）：{} 次提交 · {} 场 AI 会话 · {} 已关 Issue · {} 已合并 PR\n",
+                row.project_name,
+                row.group_name,
+                row.commits,
+                row.sessions,
+                row.closed_issues,
+                row.merged_prs
+            ));
+        }
+        if !notes.is_empty() {
+            md.push_str("\n## 近期研发手记\n\n");
+            for n in notes.iter().take(8) {
+                let prefix = n
+                    .project_name
+                    .as_deref()
+                    .map(|p| format!("[{p}] "))
+                    .unwrap_or_default();
+                md.push_str(&format!("- **{}**：{}\n", format!("{prefix}{}", n.title), n.content.lines().next().unwrap_or("")));
+            }
+        }
+
+        Ok(ReviewReport {
+            range_days: days,
+            from_date,
+            to_date,
+            total_commits,
+            total_sessions,
+            total_closed_issues,
+            total_merged_prs,
+            total_tokens,
+            total_token_input,
+            total_token_cache_read,
+            total_token_cache_write,
+            total_token_output,
+            sessions_by_source,
+            project_efforts,
+            notes,
+            markdown_summary: md,
+        })
+    }
+}
+
+pub struct PathMatcher {
+    /// (normalized_path, project_id) sorted longest first
+    exact_paths: Vec<(String, String)>,
+    /// repo leaf name (lowercase) -> project_id (only when unambiguous)
+    unique_leaves: HashMap<String, String>,
+    /// github repo slug (lowercase) -> project_id
+    github_repos: HashMap<String, String>,
+}
+
+impl PathMatcher {
+    fn new(
+        bindings: Vec<(String, String, String, Option<String>)>,
+        projects: Vec<ProjectRecord>,
+    ) -> Self {
+        let mut exact_paths: Vec<(String, String)> = bindings
+            .iter()
+            .filter(|(_, norm, _, _)| !norm.is_empty())
+            .map(|(pid, norm, _, _)| (norm.clone(), pid.clone()))
+            .collect();
+        exact_paths.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut leaf_counts: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for (pid, norm, name, gh) in &bindings {
+            let leaf = path_leaf_name(norm).to_lowercase();
+            if !leaf.is_empty() {
+                leaf_counts.entry(leaf).or_default().insert(pid.clone());
+            }
+            let name_l = name.trim().to_lowercase();
+            if !name_l.is_empty() {
+                leaf_counts.entry(name_l).or_default().insert(pid.clone());
+            }
+            if let Some(repo) = gh {
+                if let Some(rname) = repo.rsplit('/').next() {
+                    leaf_counts
+                        .entry(rname.to_lowercase())
+                        .or_default()
+                        .insert(pid.clone());
+                }
+            }
+        }
+        let mut github_repos = HashMap::new();
+        for p in &projects {
+            if let Some(ref gh) = p.github_repo {
+                let g = gh.trim().to_lowercase();
+                if !g.is_empty() {
+                    github_repos.insert(g.clone(), p.id.clone());
+                    if let Some(rname) = g.rsplit('/').next() {
+                        leaf_counts
+                            .entry(rname.to_string())
+                            .or_default()
+                            .insert(p.id.clone());
+                    }
+                }
+            }
+            leaf_counts
+                .entry(p.name.trim().to_lowercase())
+                .or_default()
+                .insert(p.id.clone());
+        }
+
+        let unique_leaves = leaf_counts
+            .into_iter()
+            .filter_map(|(leaf, set)| {
+                if set.len() == 1 {
+                    set.into_iter().next().map(|pid| (leaf, pid))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        Self {
+            exact_paths,
+            unique_leaves,
+            github_repos,
+        }
+    }
+
+    pub fn resolve(&self, cwd: &str, repo_hint: Option<&str>) -> Option<String> {
+        if let Some(hint) = repo_hint {
+            let clean = hint.trim().to_lowercase();
+            if let Some(pid) = self.github_repos.get(&clean) {
+                return Some(pid.clone());
+            }
+        }
+        let norm = normalize_path_key(cwd);
+        if norm.is_empty() {
+            return None;
+        }
+        for (bound, pid) in &self.exact_paths {
+            if norm == *bound {
+                return Some(pid.clone());
+            }
+            if norm.starts_with(bound) && norm.as_bytes().get(bound.len()) == Some(&b'/') {
+                return Some(pid.clone());
+            }
+        }
+        let leaf = path_leaf_name(&norm).to_lowercase();
+        if let Some(pid) = self.unique_leaves.get(&leaf) {
+            return Some(pid.clone());
+        }
+        // Check ancestor segment (e.g. D:/github/KeepWise/apps/keepwise-tauri -> KeepWise)
+        for seg in norm.split('/').rev().skip(1).take(3) {
+            if let Some(pid) = self.unique_leaves.get(&seg.to_lowercase()) {
+                return Some(pid.clone());
+            }
+        }
+        None
+    }
+
+    /// Return normalized project folder roots valid for filtering `modified_files` of a session.
+    pub fn project_roots_for(&self, project_id: Option<&str>, cwd: &str) -> Vec<String> {
+        let mut roots = Vec::new();
+        if let Some(pid) = project_id {
+            for (bound, bound_pid) in &self.exact_paths {
+                if bound_pid == pid {
+                    roots.push(bound.clone());
+                }
+            }
+            // Include historical cross-drive cwd (e.g. D:\github\KeepWise) when it resolves to the same project
+            if !cwd.trim().is_empty() && self.resolve(cwd, None).as_deref() == Some(pid) {
+                let norm_cwd = normalize_path_key(cwd);
+                if !norm_cwd.is_empty() && !roots.contains(&norm_cwd) {
+                    roots.push(norm_cwd);
+                }
+            }
+        } else if !cwd.trim().is_empty() {
+            let norm_cwd = normalize_path_key(cwd);
+            if !norm_cwd.is_empty() {
+                roots.push(norm_cwd);
+            }
+        }
+        roots
+    }
+}
+
+fn is_non_project_root(norm_root: &str) -> bool {
+    if norm_root.len() <= 3 {
+        return true;
+    }
+    let home_norm = normalize_path_key(&user_home_dir().to_string_lossy());
+    if !home_norm.is_empty() && norm_root == home_norm {
+        return true;
+    }
+    let lower = norm_root.to_lowercase();
+    lower.contains("/.claude")
+        || lower.contains("/.codex")
+        || lower.contains("/.gemini")
+        || lower.contains("/appdata/local/temp")
+        || lower.contains("/appdata/local/claude")
+        || lower == "/tmp"
+        || lower.starts_with("/tmp/")
+}
+
+fn is_absolute_file_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.starts_with("file://")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Keep only modified files that live inside one of `project_roots`, normalizing them to
+/// clean project-relative paths and discarding external/temp/brain/template-literal paths.
+pub fn filter_files_in_project<I>(files: I, project_roots: &[String]) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut norm_roots: Vec<String> = project_roots
+        .iter()
+        .map(|r| normalize_path_key(r))
+        .filter(|r| !r.is_empty() && !is_non_project_root(r))
+        .collect();
+    norm_roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    norm_roots.dedup();
+
+    if norm_roots.is_empty() {
+        return Vec::new();
+    }
+
+    let mut dedup: BTreeMap<String, String> = BTreeMap::new();
+    for raw in files {
+        let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+        if trimmed.is_empty()
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.contains("${")
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+            || trimmed
+                .chars()
+                .any(|c| matches!(c, '*' | '?' | '<' | '>' | '|' | '`'))
+        {
+            continue;
+        }
+
+        if is_absolute_file_path(trimmed) {
+            let mut clean = trimmed.to_string();
+            if clean.starts_with("file://") {
+                clean = url::Url::parse(&clean)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or(clean);
+            }
+            if let Some(rest) = clean.strip_prefix(r"\\?\") {
+                clean = rest.to_string();
+            }
+            let slash = clean.replace('\\', "/");
+            let norm = if cfg!(windows) {
+                slash.to_lowercase()
+            } else {
+                slash.clone()
+            };
+
+            let mut matched_rel: Option<String> = None;
+            for root in &norm_roots {
+                if norm.starts_with(root) && norm.as_bytes().get(root.len()) == Some(&b'/') {
+                    let rel_slice = if slash.len() == norm.len() && slash.is_char_boundary(root.len() + 1) {
+                        &slash[root.len() + 1..]
+                    } else {
+                        &norm[root.len() + 1..]
+                    };
+                    let rel = rel_slice.trim_start_matches('/');
+                    if !rel.is_empty() && !rel.split('/').any(|seg| seg == "..") {
+                        matched_rel = Some(rel.to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(rel) = matched_rel {
+                let key = if cfg!(windows) {
+                    rel.to_lowercase()
+                } else {
+                    rel.clone()
+                };
+                dedup.entry(key).or_insert(rel);
+            }
+        } else {
+            let mut rel = trimmed.replace('\\', "/");
+            while let Some(rest) = rel.strip_prefix("./") {
+                rel = rest.to_string();
+            }
+            if rel.is_empty()
+                || rel.starts_with('/')
+                || rel.contains(':')
+                || rel.contains('$')
+                || rel.split('/').any(|seg| seg == "..")
+            {
+                continue;
+            }
+            let key = if cfg!(windows) {
+                rel.to_lowercase()
+            } else {
+                rel.clone()
+            };
+            dedup.entry(key).or_insert(rel);
+        }
+    }
+
+    dedup.into_values().take(40).collect()
+}
+
+fn build_fts_query(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|tok| tok.replace('"', ""))
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect();
+    tokens.join(" AND ")
+}
+
+fn read_project_by_id(conn: &Connection, id: &str) -> Result<Option<ProjectRecord>> {
+    conn.query_row(
+        "SELECT id, slug, name, description, group_name, lifecycle_status,
+                github_repo, default_branch, is_private, stars, progress_mode,
+                progress_value, pinned, created_at, updated_at
+         FROM projects WHERE id = ?1",
+        [id],
+        map_project_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn read_all_projects(conn: &Connection) -> Result<Vec<ProjectRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, slug, name, description, group_name, lifecycle_status,
+                github_repo, default_branch, is_private, stars, progress_mode,
+                progress_value, pinned, created_at, updated_at
+         FROM projects
+         ORDER BY pinned DESC, updated_at DESC",
+    )?;
+    let rows = stmt.query_map([], map_project_row)?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
+}
+
+fn map_project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecord> {
+    Ok(ProjectRecord {
+        id: r.get(0)?,
+        slug: r.get(1)?,
+        name: r.get(2)?,
+        description: r.get(3)?,
+        group_name: r.get(4)?,
+        lifecycle_status: r.get(5)?,
+        github_repo: r.get(6)?,
+        default_branch: r.get(7)?,
+        is_private: r.get::<_, i32>(8)? != 0,
+        stars: r.get(9)?,
+        progress_mode: r.get(10)?,
+        progress_value: r.get(11)?,
+        pinned: r.get::<_, i32>(12)? != 0,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+    })
+}
+
+fn read_bindings_for_project(
+    conn: &Connection,
+    project_id: &str,
+    machine_id: &str,
+) -> Result<(Option<String>, Vec<String>)> {
+    let mut stmt = conn.prepare(
+        "SELECT local_path, is_primary, is_alias FROM project_path_bindings
+         WHERE project_id = ?1 AND machine_id = ?2
+         ORDER BY is_primary DESC, local_path ASC",
+    )?;
+    let mut primary = None;
+    let mut aliases = Vec::new();
+    let rows = stmt.query_map(params![project_id, machine_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?, r.get::<_, i32>(2)?))
+    })?;
+    for row in rows {
+        let (path, is_primary, is_alias) = row?;
+        if is_primary != 0 && primary.is_none() {
+            primary = Some(path);
+        } else if is_alias != 0 || primary.is_some() {
+            aliases.push(path);
+        } else {
+            primary = Some(path);
+        }
+    }
+    Ok((primary, aliases))
+}
+
+fn read_git_status(conn: &Connection, project_id: &str) -> Result<Option<GitStatusSnapshot>> {
+    conn.query_row(
+        "SELECT project_id, branch, ahead, behind, staged_count, modified_count,
+                untracked_count, stash_count, dirty_files_json,
+                last_commit_hash, last_commit_subject, last_commit_at, checked_at
+         FROM git_status_snapshot WHERE project_id = ?1",
+        [project_id],
+        |r| {
+            let dirty_json: String = r.get(8)?;
+            let dirty_files = serde_json::from_str(&dirty_json).unwrap_or_default();
+            Ok(GitStatusSnapshot {
+                project_id: r.get(0)?,
+                branch: r.get(1)?,
+                ahead: r.get(2)?,
+                behind: r.get(3)?,
+                staged_count: r.get(4)?,
+                modified_count: r.get(5)?,
+                untracked_count: r.get(6)?,
+                stash_count: r.get(7)?,
+                dirty_files,
+                last_commit_hash: r.get(9)?,
+                last_commit_subject: r.get(10)?,
+                last_commit_at: r.get(11)?,
+                checked_at: r.get(12)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn read_project_commits(
+    conn: &Connection,
+    project_id: &str,
+    limit: i32,
+) -> Result<Vec<GitCommitRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT project_id, hash, short_hash, author, committed_at, subject, additions, deletions, files_json
+         FROM git_commits_cache WHERE project_id = ?1 ORDER BY committed_at DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![project_id, limit], map_commit_row)?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
+}
+
+fn map_commit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GitCommitRecord> {
+    let files_json: String = r.get(8)?;
+    Ok(GitCommitRecord {
+        project_id: r.get(0)?,
+        hash: r.get(1)?,
+        short_hash: r.get(2)?,
+        author: r.get(3)?,
+        committed_at: r.get(4)?,
+        subject: r.get(5)?,
+        additions: r.get(6)?,
+        deletions: r.get(7)?,
+        files: serde_json::from_str(&files_json).unwrap_or_default(),
+    })
+}
+
+fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AiSessionSummary> {
+    let source: String = r.get(1)?;
+    let external_id: String = r.get(2)?;
+    let files_json: String = r.get(16)?;
+    let artifacts_json: String = r.get(17)?;
+    let raw_file_path: String = r.get(20)?;
+    let origin_machine_id: String = r.get(21)?;
+    let origin_machine_name: String = r.get(22)?;
+    let dialogue_blob_key: Option<String> = r.get(23)?;
+    let is_local = !raw_file_path.trim().is_empty() && Path::new(&raw_file_path).is_file();
+    let has_cloud_dialogue = dialogue_blob_key
+        .as_deref()
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false);
+    let resume_command = if is_local {
+        match source.as_str() {
+            "claude" => Some(format!("claude --resume {external_id}")),
+            "codex" => Some(format!("codex resume {external_id}")),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(AiSessionSummary {
+        id: r.get(0)?,
+        source,
+        external_id,
+        project_id: r.get(3)?,
+        project_name: r.get(4)?,
+        parent_session_id: r.get(5)?,
+        child_count: 0,
+        title: r.get(6)?,
+        summary: r.get(7)?,
+        cwd: r.get(8)?,
+        git_branch: r.get(9)?,
+        model: r.get(10)?,
+        turn_count: r.get(11)?,
+        token_input: r.get(12)?,
+        token_cache_read: r.get(13)?,
+        token_cache_write: r.get(14)?,
+        token_output: r.get(15)?,
+        modified_files: serde_json::from_str(&files_json).unwrap_or_default(),
+        artifacts: serde_json::from_str(&artifacts_json).unwrap_or_default(),
+        started_at: r.get(18)?,
+        ended_at: r.get(19)?,
+        raw_file_path,
+        linked_commits: Vec::new(),
+        resume_command,
+        origin_machine_id,
+        origin_machine_name,
+        is_local,
+        has_cloud_dialogue,
+    })
+}
+
+fn enrich_session_counts_and_links(
+    conn: &Connection,
+    sessions: &mut [AiSessionSummary],
+) -> Result<()> {
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    // Load project path bindings once so displayed modified_files are guaranteed to stay inside project roots
+    let mut bindings_by_project: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT project_id, normalized_path FROM project_path_bindings",
+        )?;
+        for (pid, norm) in stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+        {
+            bindings_by_project.entry(pid).or_default().push(norm);
+        }
+    }
+
+    for s in sessions.iter_mut() {
+        if !s.modified_files.is_empty() {
+            let mut roots = Vec::new();
+            if let Some(ref pid) = s.project_id {
+                if let Some(bound) = bindings_by_project.get(pid) {
+                    roots.extend(bound.iter().cloned());
+                }
+                if !s.cwd.trim().is_empty() {
+                    let norm_cwd = normalize_path_key(&s.cwd);
+                    if !norm_cwd.is_empty() && !roots.contains(&norm_cwd) {
+                        roots.push(norm_cwd);
+                    }
+                }
+            } else if !s.cwd.trim().is_empty() {
+                roots.push(normalize_path_key(&s.cwd));
+            }
+            if !roots.is_empty() {
+                s.modified_files =
+                    filter_files_in_project(std::mem::take(&mut s.modified_files), &roots);
+            }
+        }
+
+        s.child_count = conn
+            .query_row(
+                "SELECT COUNT(1) FROM ai_sessions WHERE parent_session_id = ?1",
+                [&s.external_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut stmt = conn.prepare(
+            "SELECT substr(commit_hash, 1, 7) FROM session_commit_links WHERE session_id = ?1 ORDER BY confidence DESC",
+        )?;
+        s.linked_commits = stmt
+            .query_map([&s.id], |r| r.get::<_, String>(0))?
+            .flatten()
+            .collect();
+    }
+    Ok(())
+}
+
+fn read_checklist(conn: &Connection, project_id: &str) -> Result<Vec<ChecklistItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, project_id, text, done, sort_order, updated_at
+         FROM checklist_items WHERE project_id = ?1 ORDER BY done ASC, sort_order ASC",
+    )?;
+    let rows = stmt.query_map([project_id], |r| {
+        Ok(ChecklistItem {
+            id: r.get(0)?,
+            project_id: r.get(1)?,
+            text: r.get(2)?,
+            done: r.get::<_, i32>(3)? != 0,
+            sort_order: r.get(4)?,
+            updated_at: r.get(5)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
+}
+
+fn read_milestones(conn: &Connection, project_id: &str) -> Result<Vec<GhMilestoneRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT project_id, number, title, state, open_issues, closed_issues, due_on
+         FROM gh_milestones_cache WHERE project_id = ?1 ORDER BY number DESC",
+    )?;
+    let rows = stmt.query_map([project_id], |r| {
+        Ok(GhMilestoneRecord {
+            project_id: r.get(0)?,
+            number: r.get(1)?,
+            title: r.get(2)?,
+            state: r.get(3)?,
+            open_issues: r.get(4)?,
+            closed_issues: r.get(5)?,
+            due_on: r.get(6)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
+}
+
+fn read_issues(
+    conn: &Connection,
+    project_id: Option<&str>,
+    state: Option<&str>,
+) -> Result<Vec<GhIssueRecord>> {
+    let mut sql = String::from(
+        "SELECT i.project_id, p.name, COALESCE(p.github_repo, ''), i.number, i.title, i.body,
+                i.state, i.author, i.labels_json, i.milestone, i.comments_count, i.html_url,
+                i.created_at, i.updated_at, i.closed_at
+         FROM gh_issues_cache i
+         JOIN projects p ON p.id = i.project_id
+         WHERE 1=1",
+    );
+    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(pid) = project_id.filter(|s| !s.is_empty() && *s != "all") {
+        sql.push_str(" AND i.project_id = ?");
+        args.push(rusqlite::types::Value::Text(pid.to_string()));
+    }
+    if let Some(st) = state.filter(|s| !s.is_empty() && *s != "all") {
+        sql.push_str(" AND i.state = ?");
+        args.push(rusqlite::types::Value::Text(st.to_string()));
+    }
+    sql.push_str(" ORDER BY i.updated_at DESC LIMIT 200");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+        let labels_json: String = r.get(8)?;
+        Ok(GhIssueRecord {
+            project_id: r.get(0)?,
+            project_name: r.get(1)?,
+            repo: r.get(2)?,
+            number: r.get(3)?,
+            title: r.get(4)?,
+            body: r.get(5)?,
+            state: r.get(6)?,
+            author: r.get(7)?,
+            labels: serde_json::from_str(&labels_json).unwrap_or_default(),
+            milestone: r.get(9)?,
+            comments_count: r.get(10)?,
+            html_url: r.get(11)?,
+            created_at: r.get(12)?,
+            updated_at: r.get(13)?,
+            closed_at: r.get(14)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
+}
+
+fn read_prs(
+    conn: &Connection,
+    project_id: Option<&str>,
+    state: Option<&str>,
+) -> Result<Vec<GhPrRecord>> {
+    let mut sql = String::from(
+        "SELECT r.project_id, p.name, COALESCE(p.github_repo, ''), r.number, r.title, r.body,
+                r.state, r.draft, r.author, r.head_branch, r.base_branch, r.head_sha,
+                r.additions, r.deletions, r.changed_files, r.mergeable_state, r.ci_status,
+                r.checks_json, r.html_url, r.created_at, r.updated_at, r.merged_at
+         FROM gh_prs_cache r
+         JOIN projects p ON p.id = r.project_id
+         WHERE 1=1",
+    );
+    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(pid) = project_id.filter(|s| !s.is_empty() && *s != "all") {
+        sql.push_str(" AND r.project_id = ?");
+        args.push(rusqlite::types::Value::Text(pid.to_string()));
+    }
+    if let Some(st) = state.filter(|s| !s.is_empty() && *s != "all") {
+        sql.push_str(" AND r.state = ?");
+        args.push(rusqlite::types::Value::Text(st.to_string()));
+    }
+    sql.push_str(" ORDER BY r.updated_at DESC LIMIT 200");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+        let checks_json: String = r.get(17)?;
+        Ok(GhPrRecord {
+            project_id: r.get(0)?,
+            project_name: r.get(1)?,
+            repo: r.get(2)?,
+            number: r.get(3)?,
+            title: r.get(4)?,
+            body: r.get(5)?,
+            state: r.get(6)?,
+            draft: r.get::<_, i32>(7)? != 0,
+            author: r.get(8)?,
+            head_branch: r.get(9)?,
+            base_branch: r.get(10)?,
+            head_sha: r.get(11)?,
+            additions: r.get(12)?,
+            deletions: r.get(13)?,
+            changed_files: r.get(14)?,
+            mergeable_state: r.get(15)?,
+            ci_status: r.get(16)?,
+            checks: serde_json::from_str(&checks_json).unwrap_or_default(),
+            html_url: r.get(18)?,
+            created_at: r.get(19)?,
+            updated_at: r.get(20)?,
+            merged_at: r.get(21)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
+}
+
+fn read_note_by_id(conn: &Connection, id: &str) -> Result<Option<DevNoteRecord>> {
+    conn.query_row(
+        "SELECT n.id, n.project_id, p.name, n.kind, n.title, n.content, n.tags_json,
+                n.linked_issue_url, n.created_at, n.updated_at
+         FROM dev_notes n
+         LEFT JOIN projects p ON p.id = n.project_id
+         WHERE n.id = ?1",
+        [id],
+        map_note_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn read_dev_notes(
+    conn: &Connection,
+    project_id: Option<&str>,
+    limit: i32,
+) -> Result<Vec<DevNoteRecord>> {
+    let mut sql = String::from(
+        "SELECT n.id, n.project_id, p.name, n.kind, n.title, n.content, n.tags_json,
+                n.linked_issue_url, n.created_at, n.updated_at
+         FROM dev_notes n
+         LEFT JOIN projects p ON p.id = n.project_id",
+    );
+    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(pid) = project_id.filter(|s| !s.is_empty() && *s != "all") {
+        sql.push_str(" WHERE n.project_id = ?");
+        args.push(rusqlite::types::Value::Text(pid.to_string()));
+    }
+    sql.push_str(" ORDER BY n.updated_at DESC LIMIT ?");
+    args.push(rusqlite::types::Value::Integer(limit.clamp(1, 200) as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), map_note_row)?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
+}
+
+fn map_note_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DevNoteRecord> {
+    let tags_json: String = r.get(6)?;
+    Ok(DevNoteRecord {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        project_name: r.get(2)?,
+        kind: r.get(3)?,
+        title: r.get(4)?,
+        content: r.get(5)?,
+        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        linked_issue_url: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+fn build_all_project_cards(conn: &Connection, machine_id: &str) -> Result<Vec<ProjectCardView>> {
+    let projects = read_all_projects(conn)?;
+    let today = Local::now().date_naive();
+    let d7 = (today - Duration::days(6)).format("%Y-%m-%d").to_string();
+    let mut out = Vec::with_capacity(projects.len());
+
+    for project in projects {
+        let pid = project.id.clone();
+        let (primary_path, alias_paths) = read_bindings_for_project(conn, &pid, machine_id)?;
+        let git = read_git_status(conn, &pid)?;
+        let open_issues: i32 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM gh_issues_cache WHERE project_id = ?1 AND state = 'open'",
+                [&pid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let open_prs: i32 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM gh_prs_cache WHERE project_id = ?1 AND state = 'open'",
+                [&pid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let commits_7d: i32 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM git_commits_cache WHERE project_id = ?1 AND day_key >= ?2",
+                params![&pid, &d7],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let sessions_7d: i32 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM ai_sessions WHERE project_id = ?1 AND parent_session_id IS NULL AND day_key >= ?2",
+                params![&pid, &d7],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total_sessions: i32 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM ai_sessions WHERE project_id = ?1 AND parent_session_id IS NULL",
+                [&pid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut src_stmt = conn.prepare(
+            "SELECT DISTINCT source FROM ai_sessions WHERE project_id = ?1 AND parent_session_id IS NULL ORDER BY source ASC",
+        )?;
+        let ai_sources: Vec<String> = src_stmt
+            .query_map([&pid], |r| r.get::<_, String>(0))?
+            .flatten()
+            .collect();
+
+        let (checklist_done, checklist_total): (i32, i32) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN done != 0 THEN 1 ELSE 0 END), 0), COUNT(1) FROM checklist_items WHERE project_id = ?1",
+                [&pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+
+        let (ms_closed, ms_open): (i32, i32) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(closed_issues), 0), COALESCE(SUM(open_issues), 0) FROM gh_milestones_cache WHERE project_id = ?1 AND state = 'open'",
+                [&pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+
+        let computed_progress = match project.progress_mode.as_str() {
+            "manual" => project.progress_value.clamp(0, 100),
+            "checklist" if checklist_total > 0 => (checklist_done * 100) / checklist_total,
+            _ => {
+                if ms_closed + ms_open > 0 {
+                    (ms_closed * 100) / (ms_closed + ms_open)
+                } else if checklist_total > 0 {
+                    (checklist_done * 100) / checklist_total
+                } else {
+                    project.progress_value.clamp(0, 100)
+                }
+            }
+        };
+
+        // 7-day sparkline
+        let mut day_counts: HashMap<String, i32> = HashMap::new();
+        {
+            let mut s = conn.prepare(
+                "SELECT day_key, COUNT(1) FROM git_commits_cache WHERE project_id = ?1 AND day_key >= ?2 GROUP BY day_key",
+            )?;
+            for (d, c) in s
+                .query_map(params![&pid, &d7], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .flatten()
+            {
+                *day_counts.entry(d).or_insert(0) += c;
+            }
+        }
+        {
+            let mut s = conn.prepare(
+                "SELECT day_key, COUNT(1) FROM ai_sessions WHERE project_id = ?1 AND parent_session_id IS NULL AND day_key >= ?2 GROUP BY day_key",
+            )?;
+            for (d, c) in s
+                .query_map(params![&pid, &d7], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .flatten()
+            {
+                *day_counts.entry(d).or_insert(0) += c;
+            }
+        }
+        let mut sparkline_7d = Vec::with_capacity(7);
+        for offset in (0..7).rev() {
+            let d = (today - Duration::days(offset)).format("%Y-%m-%d").to_string();
+            sparkline_7d.push(*day_counts.get(&d).unwrap_or(&0));
+        }
+
+        let last_session_at: Option<String> = conn
+            .query_row(
+                "SELECT MAX(ended_at) FROM ai_sessions WHERE project_id = ?1 AND parent_session_id IS NULL",
+                [&pid],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let last_commit_at = git.as_ref().and_then(|g| g.last_commit_at.clone());
+        let last_activity_at = match (last_commit_at, last_session_at) {
+            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        out.push(ProjectCardView {
+            project,
+            primary_path,
+            alias_paths,
+            git,
+            open_issues,
+            open_prs,
+            commits_7d,
+            sessions_7d,
+            total_sessions,
+            ai_sources,
+            checklist_done,
+            checklist_total,
+            computed_progress,
+            sparkline_7d,
+            last_activity_at,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.project
+            .pinned
+            .cmp(&a.project.pinned)
+            .then_with(|| b.last_activity_at.cmp(&a.last_activity_at))
+            .then_with(|| a.project.name.cmp(&b.project.name))
+    });
+    Ok(out)
+}
+
+fn build_unified_timeline(
+    commits: &[GitCommitRecord],
+    sessions: &[AiSessionSummary],
+    issues: &[GhIssueRecord],
+    prs: &[GhPrRecord],
+    notes: &[DevNoteRecord],
+    project_name: Option<&str>,
+    limit: usize,
+) -> Vec<TimelineEvent> {
+    let mut events = Vec::new();
+    for c in commits.iter().take(45) {
+        events.push(TimelineEvent {
+            id: format!("commit-{}", c.hash),
+            kind: "commit".to_string(),
+            timestamp: c.committed_at.clone(),
+            project_id: Some(c.project_id.clone()),
+            project_name: project_name.map(|s| s.to_string()),
+            title: c.subject.clone(),
+            subtitle: format!("{} · +{} / -{}", c.short_hash, c.additions, c.deletions),
+            badge: Some(c.short_hash.clone()),
+            source: Some("git".to_string()),
+            ref_id: c.hash.clone(),
+            linked_refs: Vec::new(),
+        });
+    }
+    for s in sessions.iter().take(45) {
+        let mut sub_parts = vec![format!("{} 轮对话", s.turn_count)];
+        if !s.modified_files.is_empty() {
+            sub_parts.push(format!("改动 {} 文件", s.modified_files.len()));
+        }
+        if !s.linked_commits.is_empty() {
+            sub_parts.push(format!("{} 提交", s.linked_commits.len()));
+        }
+        events.push(TimelineEvent {
+            id: format!("session-{}", s.id),
+            kind: "session".to_string(),
+            timestamp: s.ended_at.clone(),
+            project_id: s.project_id.clone(),
+            project_name: s.project_name.clone().or_else(|| project_name.map(|n| n.to_string())),
+            title: s.title.clone(),
+            subtitle: sub_parts.join(" · "),
+            badge: s.model.clone(),
+            source: Some(s.source.clone()),
+            ref_id: s.id.clone(),
+            linked_refs: s.linked_commits.clone(),
+        });
+    }
+    for pr in prs.iter().take(20) {
+        events.push(TimelineEvent {
+            id: format!("pr-{}-{}", pr.project_id, pr.number),
+            kind: "pr".to_string(),
+            timestamp: pr.merged_at.clone().unwrap_or_else(|| pr.updated_at.clone()),
+            project_id: Some(pr.project_id.clone()),
+            project_name: Some(pr.project_name.clone()),
+            title: format!("PR #{} {}", pr.number, pr.title),
+            subtitle: format!("{} → {} · {}", pr.head_branch, pr.base_branch, pr.state),
+            badge: Some(pr.ci_status.clone()),
+            source: Some("github".to_string()),
+            ref_id: pr.number.to_string(),
+            linked_refs: Vec::new(),
+        });
+    }
+    for issue in issues.iter().take(20) {
+        events.push(TimelineEvent {
+            id: format!("issue-{}-{}", issue.project_id, issue.number),
+            kind: "issue".to_string(),
+            timestamp: issue.closed_at.clone().unwrap_or_else(|| issue.updated_at.clone()),
+            project_id: Some(issue.project_id.clone()),
+            project_name: Some(issue.project_name.clone()),
+            title: format!("Issue #{} {}", issue.number, issue.title),
+            subtitle: format!("状态 {}", issue.state),
+            badge: issue.milestone.clone(),
+            source: Some("github".to_string()),
+            ref_id: issue.number.to_string(),
+            linked_refs: Vec::new(),
+        });
+    }
+    for note in notes.iter().take(15) {
+        events.push(TimelineEvent {
+            id: format!("note-{}", note.id),
+            kind: "note".to_string(),
+            timestamp: note.updated_at.clone(),
+            project_id: note.project_id.clone(),
+            project_name: note.project_name.clone(),
+            title: note.title.clone(),
+            subtitle: note.content.lines().next().unwrap_or("").to_string(),
+            badge: Some(note.kind.clone()),
+            source: Some("note".to_string()),
+            ref_id: note.id.clone(),
+            linked_refs: Vec::new(),
+        });
+    }
+    events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    events.truncate(limit);
+    events
+}
+
+fn build_global_timeline(
+    commits: &[GitCommitRecord],
+    sessions: &[AiSessionSummary],
+    notes: &[DevNoteRecord],
+    names: &mut HashMap<String, String>,
+    limit: usize,
+) -> Vec<TimelineEvent> {
+    let mut events = Vec::new();
+    for c in commits {
+        let pname = names.get(&c.project_id).cloned();
+        events.push(TimelineEvent {
+            id: format!("commit-{}", c.hash),
+            kind: "commit".to_string(),
+            timestamp: c.committed_at.clone(),
+            project_id: Some(c.project_id.clone()),
+            project_name: pname,
+            title: c.subject.clone(),
+            subtitle: format!("{} · +{} / -{}", c.short_hash, c.additions, c.deletions),
+            badge: Some(c.short_hash.clone()),
+            source: Some("git".to_string()),
+            ref_id: c.hash.clone(),
+            linked_refs: Vec::new(),
+        });
+    }
+    for s in sessions {
+        let pname = s
+            .project_name
+            .clone()
+            .or_else(|| s.project_id.as_ref().and_then(|id| names.get(id).cloned()));
+        events.push(TimelineEvent {
+            id: format!("session-{}", s.id),
+            kind: "session".to_string(),
+            timestamp: s.ended_at.clone(),
+            project_id: s.project_id.clone(),
+            project_name: pname,
+            title: s.title.clone(),
+            subtitle: format!("{} 轮对话", s.turn_count),
+            badge: s.model.clone(),
+            source: Some(s.source.clone()),
+            ref_id: s.id.clone(),
+            linked_refs: s.linked_commits.clone(),
+        });
+    }
+    for n in notes {
+        events.push(TimelineEvent {
+            id: format!("note-{}", n.id),
+            kind: "note".to_string(),
+            timestamp: n.updated_at.clone(),
+            project_id: n.project_id.clone(),
+            project_name: n.project_name.clone(),
+            title: n.title.clone(),
+            subtitle: n.content.lines().next().unwrap_or("").to_string(),
+            badge: Some(n.kind.clone()),
+            source: Some("note".to_string()),
+            ref_id: n.id.clone(),
+            linked_refs: Vec::new(),
+        });
+    }
+    events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    events.truncate(limit);
+    events
+}
+
+fn build_resume_context_md(
+    card: &ProjectCardView,
+    commits: &[GitCommitRecord],
+    sessions: &[AiSessionSummary],
+    issues: &[GhIssueRecord],
+    prs: &[GhPrRecord],
+    checklist: &[ChecklistItem],
+) -> String {
+    let mut out = format!("# 项目上下文简报：{}\n", card.project.name);
+    if let Some(ref repo) = card.project.github_repo {
+        out.push_str(&format!("- GitHub: `{repo}`\n"));
+    }
+    if let Some(ref lp) = card.primary_path {
+        out.push_str(&format!("- 本地路径: `{lp}`\n"));
+    }
+    if let Some(ref g) = card.git {
+        out.push_str(&format!(
+            "- 当前分支: `{}` (领先 {} / 落后 {}，未提交 {} 项)\n",
+            g.branch,
+            g.ahead,
+            g.behind,
+            g.staged_count + g.modified_count + g.untracked_count
+        ));
+    }
+    if !commits.is_empty() {
+        out.push_str("\n## 最近提交\n");
+        for c in commits.iter().take(5) {
+            out.push_str(&format!("- `{}` {} ({})\n", c.short_hash, c.subject, &c.committed_at[..10.min(c.committed_at.len())]));
+        }
+    }
+    if !sessions.is_empty() {
+        out.push_str("\n## 最近 AI 协作会话\n");
+        for s in sessions.iter().take(3) {
+            out.push_str(&format!("- [{}] {} ({} 轮)\n", s.source, s.title, s.turn_count));
+            if !s.summary.is_empty() {
+                out.push_str(&format!("  - 摘要：{}\n", s.summary));
+            }
+        }
+    }
+    let open_todos: Vec<&ChecklistItem> = checklist.iter().filter(|c| !c.done).collect();
+    if !open_todos.is_empty() {
+        out.push_str("\n## 待办事项\n");
+        for t in open_todos.iter().take(6) {
+            out.push_str(&format!("- [ ] {}\n", t.text));
+        }
+    }
+    let open_prs: Vec<&GhPrRecord> = prs.iter().filter(|p| p.state == "open").collect();
+    if !open_prs.is_empty() {
+        out.push_str("\n## 开放 PR\n");
+        for pr in open_prs.iter().take(5) {
+            out.push_str(&format!("- PR #{} {} (`{}` → `{}`)\n", pr.number, pr.title, pr.head_branch, pr.base_branch));
+        }
+    }
+    let open_issues: Vec<&GhIssueRecord> = issues.iter().filter(|i| i.state == "open").collect();
+    if !open_issues.is_empty() {
+        out.push_str("\n## 开放 Issues\n");
+        for i in open_issues.iter().take(5) {
+            out.push_str(&format!("- #{} {}\n", i.number, i.title));
+        }
+    }
+    out
+}
+
+fn compute_source_statuses(conn: &Connection, settings: &AppSettings) -> Result<Vec<SourceStatus>> {
+    let items = [
+        ("claude", &settings.claude_dir),
+        ("codex", &settings.codex_dir),
+        ("antigravity", &settings.antigravity_dir),
+    ];
+    let mut out = Vec::new();
+    for (source, path) in items {
+        let count: i32 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM ai_sessions WHERE source = ?1 AND parent_session_id IS NULL",
+                [source],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        out.push(SourceStatus {
+            source: source.to_string(),
+            available: !path.trim().is_empty() && Path::new(path).exists(),
+            path: path.clone(),
+            session_count: count,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_normalization_handles_file_uris_and_windows_paths() {
+        let a = normalize_path_key(r"P:\github\KeepPace\");
+        let b = normalize_path_key("file:///p%3A/github/KeepPace");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn fts5_search_and_cross_drive_path_matching() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_dir(tmp.path().to_path_buf()).unwrap();
+        let proj = store
+            .upsert_project(UpsertProjectInput {
+                id: None,
+                name: "KeepWise".to_string(),
+                description: Some("个人资产管理".to_string()),
+                group_name: Some("知系套件".to_string()),
+                lifecycle_status: Some("active".to_string()),
+                github_repo: Some("gameknife/KeepWise".to_string()),
+                local_path: Some(r"P:\github\KeepWise".to_string()),
+                alias_paths: None,
+                progress_mode: None,
+                progress_value: None,
+                pinned: Some(true),
+            })
+            .unwrap();
+
+        let matcher = store.build_path_matcher().unwrap();
+        // Should match cross-drive historical path D:\github\KeepWise by unique leaf name!
+        assert_eq!(
+            matcher.resolve(r"D:\github\KeepWise\apps\keepwise-tauri", None),
+            Some(proj.id.clone())
+        );
+
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_ai_session(
+                &AiSessionSummary {
+                    id: "claude:s1".to_string(),
+                    source: "claude".to_string(),
+                    external_id: "s1".to_string(),
+                    project_id: Some(proj.id.clone()),
+                    project_name: None,
+                    parent_session_id: None,
+                    child_count: 0,
+                    title: "修复 COS 脏锁自愈逻辑".to_string(),
+                    summary: "在 Rust 层增加内存锁与重启自愈".to_string(),
+                    cwd: r"P:\github\KeepWise".to_string(),
+                    git_branch: Some("main".to_string()),
+                    model: Some("claude-opus".to_string()),
+                    turn_count: 12,
+                    token_input: 5000,
+                    token_cache_read: 4000,
+                    token_cache_write: 500,
+                    token_output: 1200,
+                    modified_files: vec!["sync.rs".to_string()],
+                    artifacts: vec![],
+                    started_at: now.clone(),
+                    ended_at: now.clone(),
+                    raw_file_path: "dummy.jsonl".to_string(),
+                    linked_commits: vec![],
+                    resume_command: None,
+                    origin_machine_id: String::new(),
+                    origin_machine_name: String::new(),
+                    is_local: true,
+                    has_cloud_dialogue: false,
+                },
+                "排查 COS 同步锁异常并加入自愈机制",
+            )
+            .unwrap();
+
+        let found = store
+            .search_sessions(Some("自愈"), None, None, 20)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].external_id, "s1");
+    }
+
+    #[test]
+    fn migrates_v1_ai_sessions_schema_and_invalidates_scan_cursors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_dir = tmp.path().join(".private").join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let db_path = app_dir.join("keepflow.sqlite");
+
+        // Simulate legacy MVP v1 database without token_cache_read / token_cache_write
+        let legacy = Connection::open(&db_path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE ai_sessions (
+                    id TEXT PRIMARY KEY, source TEXT NOT NULL, external_id TEXT NOT NULL,
+                    project_id TEXT, parent_session_id TEXT, title TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '', searchable_body TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL DEFAULT '', normalized_cwd TEXT NOT NULL DEFAULT '',
+                    git_branch TEXT, model TEXT, turn_count INTEGER NOT NULL DEFAULT 0,
+                    token_input INTEGER NOT NULL DEFAULT 0, token_output INTEGER NOT NULL DEFAULT 0,
+                    modified_files_json TEXT NOT NULL DEFAULT '[]',
+                    artifacts_json TEXT NOT NULL DEFAULT '[]',
+                    started_at TEXT NOT NULL, ended_at TEXT NOT NULL,
+                    day_key TEXT NOT NULL, raw_file_path TEXT NOT NULL,
+                    UNIQUE(source, external_id)
+                );
+                CREATE TABLE scan_cursors (
+                    file_path TEXT PRIMARY KEY, source TEXT NOT NULL,
+                    mtime_ms INTEGER NOT NULL, file_size INTEGER NOT NULL, scanned_at TEXT NOT NULL
+                );
+                INSERT INTO scan_cursors VALUES('antigravity:old','antigravity',123,456,'2026-12-03T00:00:00Z');",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let store = Store::open_in_dir(tmp.path().to_path_buf()).unwrap();
+        // Old cursor must have been cleared by v2 schema migration
+        assert_eq!(store.get_scan_cursor("antigravity:old").unwrap(), None);
+        // Searching sessions must succeed with the new columns present
+        assert!(store.search_sessions(None, None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn filters_out_non_project_modified_files_and_normalizes_project_paths() {
+        let roots = vec![r"P:\github\KeepFlow".to_string()];
+        let raw = vec![
+            r"P:\github\KeepFlow\src\App.tsx".to_string(),
+            r"p:/github/keepflow/src/App.tsx".to_string(), // duplicate different case
+            r"p:\github\KeepFlow\src-tauri\src\store.rs".to_string(),
+            r"C:\Users\kaimi\.gemini\antigravity\brain\abc\plan.md".to_string(),
+            r"C:\Users\kaimi\.claude\projects\P--github-KeepFlow\memory\MEMORY.md".to_string(),
+            r"C:\Users\kaimi\AppData\Local\Temp\claude\scratchpad\tmp.py".to_string(),
+            r"P:\github\keep-suite-kit\packages\ui\src\BrandLockup.tsx".to_string(),
+            r"P:\github\KeepFlow-backup\src\App.tsx".to_string(), // sibling prefix trap!
+            r"${base}public/index.html".to_string(),
+            r"../outside/secret.txt".to_string(),
+            r"README.md".to_string(),
+        ];
+        let kept = filter_files_in_project(raw, &roots);
+        assert_eq!(
+            kept,
+            vec![
+                "README.md".to_string(),
+                "src-tauri/src/store.rs".to_string(),
+                "src/App.tsx".to_string(),
+            ]
+        );
+    }
+}
