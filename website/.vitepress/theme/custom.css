@@ -1,0 +1,240 @@
+/* =============================================================================
+   知脉 · KeepFlow Website Theme
+   Paper Light / Warm Night Dark × 晨曦暖金 (Warm Ochre Gold) from @keep-suite/tokens
+   ============================================================================= */
+
+:root {
+  --vp-c-brand-1: #74451d;
+  --vp-c-brand-2: #8a5526;
+  --vp-c-brand-3: #b0743d;
+  --vp-c-brand-soft: rgba(138, 85, 38, 0.11);
+
+  --vp-c-bg: #f4efe5;
+  --vp-c-bg-alt: #fcf9f3;
+  --vp-c-bg-elv: #fcf9f3;
+  --vp-c-bg-soft: #eee6d9;
+
+  --vp-c-border: rgba(84, 64, 36, 0.11);
+  --vp-c-divider: rgba(84, 64, 36, 0.075);
+  --vp-c-gutter: rgba(84, 64, 36, 0.05);
+
+  --vp-c-text-1: #2b241b;
+  --vp-c-text-2: #54493b;
+  --vp-c-text-3: #786c5c;
+
+  --ks-highlight: #1f1912;
+  --ks-accent: #8a5526;
+  --ks-accent-strong: #6e411a;
+  --ks-accent-2: #46609c;
+  --ks-accent-soft: rgba(138, 85, 38, 0.11);
+  --ks-accent-border: rgba(138, 85, 38, 0.28);
+  --ks-cta-bg: linear-gradient(135deg, #9a602c 0%, #75451c 100%);
+  --ks-cta-text: #ffffff;
+  --ks-cta-shadow: 0 8px 20px -4px rgba(117, 69, 28, 0.38);
+
+  --ks-card-bg: rgba(252, 249, 243, 0.9);
+  --ks-card-border: rgba(84, 64, 36, 0.11);
+  --ks-card-hover-border: rgba(138, 85, 38, 0.38);
+  --ks-card-glow: 0 12px 28px -10px rgba(117, 69, 28, 0.16);
+
+  --ks-grid-color: rgba(84, 64, 36, 0.045);
+  --ks-radial-color: rgba(176, 116, 61, 0.14);
+  --ks-radial-color-2: rgba(70, 96, 156, 0.085);
+  --ks-gradient-text-start: #2b241b;
+  --ks-gradient-text-end: #75451c;
+  --ks-nav-bg: rgba(244, 239, 229, 0.88);
+  --ks-code-bg: #1a1510;
+  --ks-code-text: #f3eadc;
+  --ks-code-comment: #998a77;
+  --ks-code-cmd: #e6c9a1;
+
+  --ks-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace;
+  --vp-nav-height: 64px;
+}
+
+html.dark {
+  --vp-c-brand-1: #e6c9a1;
+  --vp-c-brand-2: #dcb98c;
+  --vp-c-brand-3: #c49a68;
+  --vp-c-brand-soft: rgba(220, 185, 140, 0.15);
+
+  --vp-c-bg: #120f0c;
+  --vp-c-bg-alt: #1a1612;
+  --vp-c-bg-elv: #211c17;
+  --vp-c-bg-soft: #17130f;
+
+  --vp-c-border: rgba(236, 222, 200, 0.11);
+  --vp-c-divider: rgba(236, 222, 200, 0.07);
+  --vp-c-gutter: rgba(236, 222, 200, 0.05);
+
+  --vp-c-text-1: #efe8dc;
+  --vp-c-text-2: #d3c9ba;
+  --vp-c-text-3: #9b8f7f;
+
+  --ks-highlight: #fbf7ef;
+  --ks-accent: #dcb98c;
+  --ks-accent-strong: #ebd2ae;
+  --ks-accent-2: #a6b8e8;
+  --ks-accent-soft: rgba(220, 185, 140, 0.14);
+  --ks-accent-border: rgba(220, 185, 140, 0.34);
+  --ks-cta-bg: linear-gradient(135deg, #c69862 0%, #9b6a37 100%);
+  --ks-cta-text: #ffffff;
+  --ks-cta-shadow: 0 10px 24px -6px rgba(155, 106, 55, 0.48);
+
+  --ks-card-bg: rgba(28, 24, 19, 0.86);
+  --ks-card-border: rgba(236, 222, 200, 0.11);
+  --ks-card-hover-border: rgba(220, 185, 140, 0.4);
+  --ks-card-glow: 0 14px 32px -12px rgba(0, 0, 0, 0.78);
+
+  --ks-grid-color: rgba(236, 222, 200, 0.032);
+  --ks-radial-color: rgba(206, 156, 98, 0.13);
+  --ks-radial-color-2: rgba(166, 184, 232, 0.085);
+  --ks-gradient-text-start: #fbf7ef;
+  --ks-gradient-text-end: #dcb98c;
+  --ks-nav-bg: rgba(18, 15, 12, 0.88);
+  --ks-code-bg: #15110d;
+  --ks-code-text: #f3eadc;
+  --ks-code-comment: #8b7e6d;
+  --ks-code-cmd: #e6c9a1;
+}
+
+html {
+  background-color: var(--vp-c-bg);
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  font-family: "SF Pro Display", "Segoe UI Variable", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  letter-spacing: -0.01em;
+  margin: 0;
+  padding: 0;
+}
+
+.VPNav {
+  background-color: var(--ks-nav-bg) !important;
+  backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--vp-c-border) !important;
+}
+
+.VPNavBarMenuLink:hover,
+.VPNavBarMenuLink.active {
+  color: var(--ks-accent-strong) !important;
+}
+
+.VPContent:not(.has-sidebar) .VPDoc .container {
+  max-width: 100% !important;
+}
+
+.VPContent:not(.has-sidebar) .VPDoc .content-container {
+  max-width: 100% !important;
+  padding: 0 !important;
+}
+
+.VPDoc.has-sidebar .container {
+  max-width: 1160px !important;
+  margin: 0 auto;
+}
+
+.VPDoc.has-sidebar .content-container {
+  max-width: 820px !important;
+}
+
+.ks-card {
+  background: var(--ks-card-bg);
+  border: 1px solid var(--ks-card-border);
+  border-radius: 14px;
+  backdrop-filter: blur(12px);
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  position: relative;
+  overflow: hidden;
+}
+
+.ks-card:hover {
+  border-color: var(--ks-card-hover-border);
+  box-shadow: var(--ks-card-glow);
+  transform: translateY(-2px);
+}
+
+.ks-gradient-text {
+  background: linear-gradient(135deg, var(--ks-gradient-text-start) 25%, var(--ks-gradient-text-end) 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.ks-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  background: var(--ks-accent-soft);
+  border: 1px solid var(--ks-accent-border);
+  color: var(--ks-accent-strong);
+}
+
+.ks-grid-bg {
+  background-image:
+    linear-gradient(to right, var(--ks-grid-color) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--ks-grid-color) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+.ks-radial-glow {
+  position: absolute;
+  width: 620px;
+  height: 620px;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--ks-radial-color) 0%, transparent 70%);
+  pointer-events: none;
+  filter: blur(56px);
+}
+
+.ks-radial-glow-2 {
+  background: radial-gradient(circle, var(--ks-radial-color-2) 0%, transparent 70%);
+}
+
+.ks-mono {
+  font-family: var(--ks-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.vp-doc div[class*='language-'] {
+  border: 1px solid var(--vp-c-border);
+  border-radius: 10px;
+}
+
+html.dark .vp-doc div[class*='language-'] {
+  background-color: var(--ks-code-bg);
+}
+
+.vp-doc table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 20px 0;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--vp-c-border);
+}
+
+.vp-doc th {
+  background: var(--vp-c-bg-soft);
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--vp-c-border);
+  color: var(--ks-highlight);
+}
+
+.vp-doc td {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--vp-c-divider);
+  color: var(--vp-c-text-1);
+}
+
+a {
+  transition: color 0.2s ease;
+}

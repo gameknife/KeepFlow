@@ -21,6 +21,7 @@ import {
   OverlayTitlebar,
   UpdatePrompt,
   UtilityCluster,
+  useAppUpdate,
   useCosSync,
 } from "@keep-suite/ui";
 import {
@@ -212,6 +213,10 @@ export function App() {
     onOpenSettings: () => setSettingsState({ open: true, tab: "sync" }),
   });
 
+  const appUpdate = useAppUpdate(flowUpdateApi, {
+    enabled: isTauriRuntime(),
+  });
+
   // Initial boot: load DB immediately, then silently trigger incremental scan if empty or fresh
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -250,6 +255,9 @@ export function App() {
   return (
     <>
       {isTauriRuntime() && <OverlayTitlebar actions={flowWindowActions} />}
+      {isTauriRuntime() && (
+        <UpdatePrompt api={flowUpdateApi} appName="知脉" controller={appUpdate} />
+      )}
 
       <div className={`flow-shell ${collapsed ? "is-collapsed" : ""}`}>
         <aside className="flow-sidebar">
@@ -352,7 +360,6 @@ export function App() {
         </aside>
 
         <main className="flow-main" ref={mainRef}>
-          {isTauriRuntime() && <UpdatePrompt api={flowUpdateApi} appName="知脉" />}
 
           {view === "overview" && (
             <OverviewView
@@ -592,6 +599,7 @@ export function App() {
         appearance={appearance}
         onChangeAppearance={setAppearance}
         sync={cosSync}
+        update={appUpdate}
         githubAuth={dashboard?.githubAuth ?? null}
         onClose={() => setSettingsState((s) => ({ ...s, open: false }))}
         onSettingsSaved={() => void handleScanAll(false)}

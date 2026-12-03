@@ -1,15 +1,23 @@
 import { useEffect, useState } from "react";
-import { Check, KeyRound, X } from "lucide-react";
+import { getVersion } from "@tauri-apps/api/app";
+import { Check, Download, ExternalLink, KeyRound, RefreshCw, X } from "lucide-react";
 import {
   SUITE_PALETTE_OPTIONS,
   type SuiteAppearance,
   type ThemeMode,
 } from "@keep-suite/tokens";
-import { CosSyncPanel, FocusSheet, type CosSyncController } from "@keep-suite/ui";
-import { flowApi } from "../api";
+import {
+  CosSyncPanel,
+  FocusSheet,
+  type AppUpdateController,
+  type CosSyncController,
+  type UpdateInfo,
+} from "@keep-suite/ui";
+import pkg from "../../package.json";
+import { flowApi, flowUpdateApi, isTauriRuntime } from "../api";
 import type { AppSettings, GhAuthStatus } from "../types";
 
-export type SettingsTab = "workspace" | "github" | "appearance" | "sync";
+export type SettingsTab = "workspace" | "github" | "appearance" | "sync" | "about";
 
 interface Props {
   open: boolean;
@@ -17,6 +25,7 @@ interface Props {
   appearance: SuiteAppearance;
   onChangeAppearance: (next: SuiteAppearance) => void;
   sync: CosSyncController;
+  update: AppUpdateController;
   githubAuth: GhAuthStatus | null;
   onClose: () => void;
   onSettingsSaved: () => void;
@@ -30,6 +39,7 @@ export function SettingsSheet({
   appearance,
   onChangeAppearance,
   sync,
+  update,
   githubAuth,
   onClose,
   onSettingsSaved,
@@ -44,9 +54,19 @@ export function SettingsSheet({
   const [ghToken, setGhToken] = useState("");
   const [ghBusy, setGhBusy] = useState(false);
 
+  const [appVersion, setAppVersion] = useState<string>(pkg.version);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [checkedUpdate, setCheckedUpdate] = useState<UpdateInfo | null>(null);
+  const [updateHint, setUpdateHint] = useState<string | null>(null);
+
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
+    if (isTauriRuntime()) {
+      getVersion()
+        .then((v) => setAppVersion(v))
+        .catch(() => {});
+    }
     flowApi
       .getSettings()
       .then((s) => {
@@ -55,6 +75,36 @@ export function SettingsSheet({
       })
       .catch(() => {});
   }, [open, initialTab]);
+
+  const handleCheckUpdate = async () => {
+    if (!isTauriRuntime()) {
+      setUpdateHint("仅桌面原生构建支持自动检查更新。");
+      return;
+    }
+    setCheckingUpdate(true);
+    setUpdateHint(null);
+    try {
+      const info = await update.checkNow();
+      setCheckedUpdate(info);
+      if (info) {
+        setUpdateHint(`发现新版本 v${info.version}，可立即原位更新。`);
+      } else {
+        setUpdateHint("当前已是最新版本。");
+      }
+    } catch (e) {
+      setUpdateHint(`检查更新失败：${String(e)}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const openLink = (url: string) => {
+    if (isTauriRuntime()) {
+      void flowApi.openExternal(url).catch(() => {});
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
 
   const handleSaveSettings = async () => {
     if (!settings) return;
@@ -112,6 +162,7 @@ export function SettingsSheet({
                 ["github", "GitHub 连接"],
                 ["appearance", "外观主题"],
                 ["sync", "COS 加密同步"],
+                ["about", "关于与更新"],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -433,6 +484,127 @@ export function SettingsSheet({
               />
             </>
           )}
+
+          {tab === "about" && (() => {
+            const available = update.update ?? checkedUpdate;
+            const pct =
+              update.progress && update.progress.total
+                ? Math.min(100, Math.round((update.progress.downloaded / update.progress.total) * 100))
+                : null;
+            return (
+              <>
+                <div className="kf-card" style={{ padding: "16px 18px" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 15, fontWeight: 700 }}>知脉 · KeepFlow</div>
+                      <div style={{ fontSize: 12.5, color: "var(--ks-muted)", marginTop: 3 }}>
+                        当前版本 <span className="ks-mono">v{appVersion}</span> · 知系 Keep Suite 桌面研发中枢
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="kf-btn is-sm"
+                        disabled={checkingUpdate || update.phase === "installing"}
+                        onClick={() => void handleCheckUpdate()}
+                      >
+                        <RefreshCw size={13} className={checkingUpdate ? "ks-spin" : ""} />
+                        {checkingUpdate ? "检查中…" : "检查更新"}
+                      </button>
+                      {available && (
+                        <button
+                          type="button"
+                          className="kf-btn is-sm is-primary"
+                          disabled={update.phase === "installing"}
+                          onClick={() => void update.install()}
+                        >
+                          <Download size={13} />
+                          {update.phase === "installing"
+                            ? pct !== null
+                              ? `下载中 ${pct}%`
+                              : "正在更新…"
+                            : `更新至 v${available.version}`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {(updateHint || available || update.error) && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        padding: "10px 12px",
+                        borderRadius: 10,
+                        background: update.error ? "var(--ks-warn-bg)" : "var(--ks-surface-subtle)",
+                        color: update.error ? "var(--ks-warn-text)" : "var(--ks-text-2)",
+                        fontSize: 13,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span>
+                        {update.error
+                          ? update.error
+                          : updateHint ?? `检测到新版本 v${available?.version}，可点击按钮原位更新并重启。`}
+                      </span>
+                      {available && (
+                        <button
+                          type="button"
+                          className="kf-btn is-ghost is-sm"
+                          onClick={() => void flowUpdateApi.openNotes?.().catch(() => {})}
+                        >
+                          <ExternalLink size={12} /> 更新说明
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div style={{ fontSize: 12.5, color: "var(--ks-muted)", marginTop: 12, lineHeight: 1.7 }}>
+                    应用启动后会自动检查 GitHub Releases 的 <span className="ks-mono">latest.json</span>，
+                    下载前校验知系发布密钥的 minisign 签名；Windows 单文件版与 macOS 应用包均支持原位原子替换并保留本地数据。
+                  </div>
+                </div>
+
+                <div className="kf-card" style={{ padding: "14px 18px" }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 10 }}>项目链接</div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="kf-btn is-sm"
+                      onClick={() => openLink("https://gameknife.github.io/KeepFlow/")}
+                    >
+                      <ExternalLink size={13} /> 产品官网与文档
+                    </button>
+                    <button
+                      type="button"
+                      className="kf-btn is-sm"
+                      onClick={() => openLink("https://github.com/gameknife/KeepFlow")}
+                    >
+                      <ExternalLink size={13} /> GitHub 仓库
+                    </button>
+                    <button
+                      type="button"
+                      className="kf-btn is-sm"
+                      onClick={() => openLink("https://github.com/gameknife/KeepFlow/releases")}
+                    >
+                      <ExternalLink size={13} /> 全部版本与更新日志
+                    </button>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
         </div>
       </div>
     </FocusSheet>

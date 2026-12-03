@@ -1,0 +1,15 @@
+{
+  "name": "keepflow-website",
+  "version": "1.0.0",
+  "description": "Official project website and documentation for KeepFlow (知脉)",
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "preview": "vitepress preview"
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.3",
+    "vue": "^3.5.13"
+  }
+}
