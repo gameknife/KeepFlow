@@ -49,6 +49,9 @@ export const flowApi = {
     invoke("upsert_project", { input }),
   deleteProject: (projectId: string): Promise<void> =>
     invoke("delete_project", { projectId }),
+  /** 把指向同一目录的几个项目合成一个，返回保留下来的项目 */
+  mergeProjects: (projectIds: string[]): Promise<ProjectRecord> =>
+    invoke("merge_projects", { projectIds }),
   scanWorkspaceAndSessions: (forceSessions = false): Promise<ScanReport> =>
     invoke("scan_workspace_and_sessions", { forceSessions }),
   scanSingleRoot: (rootPath: string): Promise<ScanReport> =>
@@ -274,6 +277,81 @@ export function formatTokenTooltip(stats: TokenBreakdown): string {
     `非缓存净消耗: ${formatTokens(stats.uncachedTotal)}`,
     `缓存命中率: ${formatPercent(stats.cacheHitRate)}`,
   ].join("\n");
+}
+
+/**
+ * 把会话标题里的 Markdown 痕迹去掉，只留人能读的一句话：
+ * 链接只保留文字（文字本身就是网址的整段去掉），去掉加粗、行内代码、标题与引用符号。
+ * 不动单个下划线，避免误伤 snake_case 之类的标识符。
+ */
+export function plainTitle(raw: string): string {
+  const text = raw
+    .replace(/!?\[([^\]]*)\]\(([^)]*)\)/g, (_m, label: string) =>
+      /^\s*https?:\/\//i.test(label) ? "" : label,
+    )
+    .replace(/\*\*|__|`/g, "")
+    .replace(/^\s*(#{1,6}|>)\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text || raw.trim();
+}
+
+/** 解析时间戳为毫秒；兼容 ISO 与 Antigravity 的 "YYYY-MM-DD HH:MM:SS.fffffff+00:00"，失败返回 0。 */
+export function parseTimestamp(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const ts = Date.parse(iso);
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
+const WEEKDAY_CN = ["日", "一", "二", "三", "四", "五", "六"];
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function startOfLocalDay(ts: number): number {
+  const d = new Date(ts);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+/** 本地日期键，用来按天分组。 */
+export function localDayKey(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+/** 时分，例如「14:05」。 */
+export function formatClock(ts: number): string {
+  const d = new Date(ts);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/** 时间轴的日期标题：「今天 · 12 月 3 日」「11 月 27 日 · 星期五」。 */
+export function formatDayHeading(ts: number): string {
+  const d = new Date(ts);
+  const diff = Math.round((startOfLocalDay(Date.now()) - startOfLocalDay(ts)) / 86_400_000);
+  const md = `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
+  const year = d.getFullYear() === new Date().getFullYear() ? "" : `${d.getFullYear()} 年 `;
+  if (diff === 0) return `今天 · ${md}`;
+  if (diff === 1) return `昨天 · ${md}`;
+  return `${year}${md} · 星期${WEEKDAY_CN[d.getDay()]}`;
+}
+
+/** 「最后活动」式的时间：几小时内用相对时间，今天/昨天带时刻，再早只写日期。 */
+export function formatWhen(iso: string | null | undefined): string {
+  const ts = parseTimestamp(iso);
+  if (!ts) return "暂无记录";
+  const now = Date.now();
+  const diffMin = Math.floor((now - ts) / 60_000);
+  if (diffMin < 1) return "刚刚";
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin < 6 * 60) return `${Math.floor(diffMin / 60)} 小时前`;
+  const d = new Date(ts);
+  const days = Math.round((startOfLocalDay(now) - startOfLocalDay(ts)) / 86_400_000);
+  if (days === 0) return `今天 ${formatClock(ts)}`;
+  if (days === 1) return `昨天 ${formatClock(ts)}`;
+  const md = `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
+  return d.getFullYear() === new Date(now).getFullYear() ? md : `${d.getFullYear()} 年 ${md}`;
 }
 
 export function maskText(text: string, masked: boolean, placeholder = "已脱敏内容"): string {

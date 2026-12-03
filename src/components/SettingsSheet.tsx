@@ -96,7 +96,7 @@ export function SettingsSheet({
       <div className="kf-sheet-wrap">
         <div className="kf-sheet-head">
           <div>
-            <h2 style={{ margin: 0, fontSize: 18 }}>知脉设置</h2>
+            <h2 style={{ margin: 0, fontSize: 16 }}>知脉设置</h2>
             <p className="kf-card-sub">本地目录、AI 会话源（Claude Code / Codex / Antigravity）、GitHub 与 COS 同步</p>
           </div>
           <button type="button" className="kf-btn is-ghost is-sm" onClick={onClose}>
@@ -236,7 +236,7 @@ export function SettingsSheet({
                     {githubAuth?.configured ? `已连接 @${githubAuth.username ?? ""}` : "未连接"}
                   </span>
                 </div>
-                <div className="kf-msg-body" style={{ fontSize: 12.5, color: "var(--ks-text-2)" }}>
+                <div className="kf-msg-body" style={{ fontSize: 13, color: "var(--ks-text-2)" }}>
                   Token 严格保存在同目录 `.private/github/token.json`，<strong>永不纳入 COS 同步</strong>。
                   建议使用带 `repo`（或 Fine-grained Issues/Pull Requests/Contents Read+Write）权限的 Personal Access Token。
                   {githubAuth?.rateRemaining != null && (
@@ -343,8 +343,8 @@ export function SettingsSheet({
                             {active && <Check size={13} />}
                           </span>
                           <div>
-                            <div style={{ fontWeight: 600, fontSize: 13.5 }}>{opt.label}</div>
-                            <div style={{ fontSize: 11.5, color: "var(--ks-muted)" }}>
+                            <div style={{ fontWeight: 600, fontSize: 14 }}>{opt.label}</div>
+                            <div style={{ fontSize: 12, color: "var(--ks-muted)" }}>
                               {opt.description}
                             </div>
                           </div>
@@ -370,7 +370,7 @@ export function SettingsSheet({
                       marginBottom: 10,
                     }}
                   >
-                    <span style={{ fontSize: 13.5, fontWeight: 600 }}>
+                    <span style={{ fontSize: 14, fontWeight: 600 }}>
                       多机 AI 会话同步设置
                     </span>
                     <button
@@ -401,7 +401,7 @@ export function SettingsSheet({
                         display: "flex",
                         alignItems: "flex-start",
                         gap: 8,
-                        fontSize: 12.5,
+                        fontSize: 13,
                         color: "var(--ks-text)",
                         cursor: "pointer",
                       }}
@@ -416,7 +416,7 @@ export function SettingsSheet({
                       />
                       <span>
                         <strong>同步三端 AI 会话到 COS（仅人/AI 对话正文）</strong>
-                        <div style={{ fontSize: 11.5, color: "var(--ks-muted)", marginTop: 2 }}>
+                        <div style={{ fontSize: 12, color: "var(--ks-muted)", marginTop: 2 }}>
                           按会话增量压缩并进行端到端加密（XChaCha20-Poly1305）上传，支持跨设备全文检索与按需回看；不同步原始工具输出、命令行日志与本地磁盘路径。
                         </div>
                       </span>

@@ -17,12 +17,16 @@ import {
   maskProjectLabel,
   maskText,
 } from "../api";
-import type { DevNoteRecord, ProjectCardView, ReviewReport } from "../types";
+import type { DevNoteRecord, HeatmapDay, ProjectCardView, ReviewReport } from "../types";
+import { HeatmapCard } from "./HeatmapCard";
 
 interface Props {
   projects: ProjectCardView[];
+  heatmap: HeatmapDay[];
   privacyMasked: boolean;
   refreshToken: number;
+  onOpenProject: (projectId: string) => void;
+  onOpenSession: (sessionId: string) => void;
   onOpenNoteEditor: (projectId?: string, note?: DevNoteRecord) => void;
   onConvertNoteToIssue: (note: DevNoteRecord) => void;
   onRefreshAll: () => void;
@@ -31,8 +35,11 @@ interface Props {
 
 export function ReviewView({
   projects,
+  heatmap,
   privacyMasked,
   refreshToken,
+  onOpenProject,
+  onOpenSession,
   onOpenNoteEditor,
   onConvertNoteToIssue,
   onRefreshAll,
@@ -270,7 +277,7 @@ export function ReviewView({
               <div className="kf-kpi-label">协作交付</div>
               <div className="kf-kpi-val ks-tnum">
                 {report.totalMergedPrs}
-                <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ks-muted)", marginLeft: 6 }}>
+                <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ks-muted)", marginLeft: 6 }}>
                   PR 合并 · {report.totalClosedIssues} Issue 关闭
                 </span>
               </div>
@@ -313,6 +320,16 @@ export function ReviewView({
             })()}
           </section>
 
+          {/* 年度热力图从今日页移到这里：它是回顾用的，不是每天打开要先看的 */}
+          {heatmap.length > 0 && (
+            <HeatmapCard
+              days={heatmap}
+              privacyMasked={privacyMasked}
+              onSelectProject={onOpenProject}
+              onSelectSession={onOpenSession}
+            />
+          )}
+
           <section className="kf-two-col">
             <div className="kf-card">
               <div className="kf-card-head">
@@ -333,7 +350,7 @@ export function ReviewView({
                     return (
                       <div key={row.projectId} className="kf-row-item" style={{ flexDirection: "column", gap: 7 }}>
                         <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center" }}>
-                          <span style={{ fontWeight: 600, fontSize: 13.5 }}>
+                          <span style={{ fontWeight: 600, fontSize: 14 }}>
                             {maskProjectLabel(row.projectName, privacyMasked, false, idx + 1)}
                           </span>
                           <span className="ks-mono" style={{ fontSize: 12, color: "var(--ks-muted)" }}>
@@ -402,7 +419,7 @@ export function ReviewView({
                       <div key={n.id} className="kf-row-item">
                         <div className="kf-row-main">
                           <div className="kf-row-title">{n.title}</div>
-                          <div style={{ fontSize: 12.5, color: "var(--ks-text-2)", whiteSpace: "pre-wrap" }}>
+                          <div style={{ fontSize: 13, color: "var(--ks-text-2)", whiteSpace: "pre-wrap" }}>
                             {maskText(n.content, privacyMasked, "手记正文已脱敏")}
                           </div>
                           <div className="kf-row-sub">

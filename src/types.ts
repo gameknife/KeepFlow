@@ -76,7 +76,16 @@ export interface ProjectCardView {
   checklistTotal: number;
   computedProgress: number;
   sparkline7d: number[];
+  /** 近 30 天每天的提交 + 会话数，最后一项是今天 */
+  sparkline30d: number[];
+  /** 各 AI 来源的会话总数，按数量从多到少 */
+  aiSourceCounts: ProjectSourceCount[];
   lastActivityAt: string | null;
+}
+
+export interface ProjectSourceCount {
+  source: string;
+  count: number;
 }
 
 export interface AiSessionArtifact {
@@ -94,7 +103,10 @@ export interface AiSessionSummary {
   parentSessionId: string | null;
   childCount: number;
   title: string;
+  /** 末答：最后一段成形的回答 */
   summary: string;
+  /** 首问：第一条提问；标题是自定义或生成的标题时用它看出最初问了什么 */
+  firstPrompt: string;
   cwd: string;
   gitBranch: string | null;
   model: string | null;

@@ -1,7 +1,6 @@
 use crate::models::{GitCommitRecord, GitDirtyFile, GitStatusSnapshot, UpsertProjectInput};
-use crate::store::Store;
+use crate::store::{canonical_utc, now_utc_iso, Store};
 use anyhow::{anyhow, Result};
-use chrono::Utc;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -267,7 +266,7 @@ pub fn probe_git_status(project_id: &str, repo_dir: &Path) -> Result<GitStatusSn
             Some((
                 Some(parts[0].to_string()),
                 Some(parts[2].to_string()),
-                Some(parts[1].to_string()),
+                Some(canonical_utc(parts[1])),
             ))
         } else {
             None
@@ -288,7 +287,7 @@ pub fn probe_git_status(project_id: &str, repo_dir: &Path) -> Result<GitStatusSn
         last_commit_hash,
         last_commit_subject,
         last_commit_at,
-        checked_at: Utc::now().to_rfc3339(),
+        checked_at: now_utc_iso(),
     })
 }
 
@@ -324,7 +323,7 @@ pub fn collect_recent_commits(
                     hash: parts[0].to_string(),
                     short_hash: parts[1].to_string(),
                     author: parts[2].to_string(),
-                    committed_at: parts[3].to_string(),
+                    committed_at: canonical_utc(parts[3]),
                     subject: parts[4].to_string(),
                     additions: 0,
                     deletions: 0,

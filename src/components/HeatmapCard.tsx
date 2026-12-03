@@ -211,7 +211,7 @@ export function HeatmapCard({
                         <span className="ks-mono">{ev.subtitle}</span>
                       </div>
                     </div>
-                    <span className="ks-mono" style={{ fontSize: 11.5, color: "var(--ks-muted)" }}>
+                    <span className="ks-mono" style={{ fontSize: 12, color: "var(--ks-muted)" }}>
                       {formatShortDateTime(ev.timestamp)}
                     </span>
                   </div>

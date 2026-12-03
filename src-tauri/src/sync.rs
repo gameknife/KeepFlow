@@ -6,7 +6,10 @@
 
 use crate::models::{AiSessionMessage, AppSettings};
 use crate::sessions;
-use crate::store::{day_key_from_iso, Store};
+use crate::store::{
+    canonical_utc, day_key_from_iso, merge_projects_on_conn, read_merged_project_map,
+    resolve_merged_project, write_merged_project_map, Store,
+};
 use chrono::Utc;
 use flate2::read::GzDecoder;
 use flate2::{Compression, GzBuilder};
@@ -44,6 +47,9 @@ pub struct KeepFlowSyncSnapshot {
     pub dev_notes: Vec<SyncNoteRow>,
     #[serde(default)]
     pub ai_sessions: Vec<SyncAiSessionRow>,
+    /// 已合并掉的项目：被并掉的 id → 保留的 id
+    #[serde(default)]
+    pub merged_projects: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,12 +390,14 @@ pub fn export_sync_payload_from_db(db_bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
 
+    let merged_projects = read_merged_project_map(&conn);
     let snapshot = KeepFlowSyncSnapshot {
         version: SNAPSHOT_SCHEMA_VERSION,
         projects,
         checklist_items,
         dev_notes,
         ai_sessions,
+        merged_projects,
     };
     let json = serde_json::to_vec(&snapshot).map_err(|e| format!("序列化同步快照失败: {e}"))?;
     compress_deterministic_gzip(&json)
@@ -403,8 +411,15 @@ pub fn merge_sync_snapshots(remote_bytes: &[u8], local_bytes: &[u8]) -> Result<V
     let local: KeepFlowSyncSnapshot =
         serde_json::from_slice(&local_plain).map_err(|e| format!("解析本地快照失败: {e}"))?;
 
+    let mut merged_projects = remote.merged_projects.clone();
+    merged_projects.extend(local.merged_projects.clone());
+    let remap_pid = |pid: &str| resolve_merged_project(&merged_projects, pid);
+
     let mut projects_map: BTreeMap<String, SyncProjectRow> = BTreeMap::new();
     for p in remote.projects.into_iter().chain(local.projects) {
+        if merged_projects.contains_key(&p.id) {
+            continue;
+        }
         let key = p
             .github_repo
             .as_deref()
@@ -420,7 +435,8 @@ pub fn merge_sync_snapshots(remote_bytes: &[u8], local_bytes: &[u8]) -> Result<V
     }
 
     let mut checks_map: BTreeMap<String, SyncChecklistRow> = BTreeMap::new();
-    for c in remote.checklist_items.into_iter().chain(local.checklist_items) {
+    for mut c in remote.checklist_items.into_iter().chain(local.checklist_items) {
+        c.project_id = remap_pid(&c.project_id);
         match checks_map.get(&c.id) {
             Some(prev) if prev.updated_at > c.updated_at => {}
             _ => {
@@ -430,7 +446,8 @@ pub fn merge_sync_snapshots(remote_bytes: &[u8], local_bytes: &[u8]) -> Result<V
     }
 
     let mut notes_map: BTreeMap<String, SyncNoteRow> = BTreeMap::new();
-    for n in remote.dev_notes.into_iter().chain(local.dev_notes) {
+    for mut n in remote.dev_notes.into_iter().chain(local.dev_notes) {
+        n.project_id = n.project_id.as_deref().map(|pid| remap_pid(pid));
         match notes_map.get(&n.id) {
             Some(prev) if prev.updated_at > n.updated_at => {}
             _ => {
@@ -440,7 +457,11 @@ pub fn merge_sync_snapshots(remote_bytes: &[u8], local_bytes: &[u8]) -> Result<V
     }
 
     let mut sessions_map: BTreeMap<String, SyncAiSessionRow> = BTreeMap::new();
-    for s in remote.ai_sessions.into_iter().chain(local.ai_sessions) {
+    for mut s in remote.ai_sessions.into_iter().chain(local.ai_sessions) {
+        // 旧版本客户端上传的时间格式不统一，先归一再比较先后
+        s.started_at = canonical_utc(&s.started_at);
+        s.ended_at = canonical_utc(&s.ended_at);
+        s.project_id = s.project_id.as_deref().map(|pid| remap_pid(pid));
         let key = format!("{}:{}", s.source, s.external_id);
         match sessions_map.get(&key) {
             Some(prev) => {
@@ -501,6 +522,7 @@ pub fn merge_sync_snapshots(remote_bytes: &[u8], local_bytes: &[u8]) -> Result<V
         checklist_items: checks_map.into_values().collect(),
         dev_notes: notes_map.into_values().collect(),
         ai_sessions: sessions_map.into_values().collect(),
+        merged_projects,
     };
     let json = serde_json::to_vec(&merged).map_err(|e| format!("序列化合并快照失败: {e}"))?;
     compress_deterministic_gzip(&json)
@@ -542,7 +564,19 @@ pub fn apply_sync_payload_to_store(store: &Store, payload_bytes: &[u8]) -> Resul
 
     let mut project_id_map: HashMap<String, String> = HashMap::new();
 
+    // 合并记录：本机的与快照带来的取并集
+    let mut merged_projects = read_merged_project_map(&conn);
+    merged_projects.extend(snap.merged_projects.clone());
+    if !merged_projects.is_empty() {
+        write_merged_project_map(&conn, &merged_projects)
+            .map_err(|e| format!("保存项目合并记录失败: {e}"))?;
+    }
+
     for p in &snap.projects {
+        // 已经并掉的项目不再插回来，后面统一映射到保留的项目
+        if merged_projects.contains_key(&p.id) {
+            continue;
+        }
         let existing_local_id = known_ids
             .get(&p.id)
             .cloned()
@@ -621,6 +655,36 @@ pub fn apply_sync_payload_to_store(store: &Store, payload_bytes: &[u8]) -> Resul
         }
     }
 
+    // 其他机器上做过的合并，在本机补做一遍
+    let mut dropped_to_keep: HashMap<String, String> = HashMap::new();
+    for drop_id in merged_projects.keys() {
+        let keep_remote = resolve_merged_project(&merged_projects, drop_id);
+        let Some(keep_local) = project_id_map
+            .get(&keep_remote)
+            .cloned()
+            .or_else(|| known_ids.get(&keep_remote).cloned())
+        else {
+            continue;
+        };
+        if keep_local == *drop_id {
+            continue;
+        }
+        if known_ids.contains_key(drop_id) {
+            merge_projects_on_conn(&conn, &keep_local, drop_id)
+                .map_err(|e| format!("合并项目失败: {e}"))?;
+            known_ids.remove(drop_id);
+        }
+        project_id_map.insert(drop_id.clone(), keep_local.clone());
+        dropped_to_keep.insert(drop_id.clone(), keep_local);
+    }
+    if !dropped_to_keep.is_empty() {
+        for v in id_by_slug.values_mut().chain(id_by_repo.values_mut()) {
+            if let Some(k) = dropped_to_keep.get(v) {
+                *v = k.clone();
+            }
+        }
+    }
+
     for c in &snap.checklist_items {
         let mapped_pid = project_id_map
             .get(&c.project_id)
@@ -667,7 +731,12 @@ pub fn apply_sync_payload_to_store(store: &Store, payload_bytes: &[u8]) -> Resul
 
     // Apply synced AI sessions (metadata + FTS index + cloud dialogue refs)
     if should_sync_ai_sessions(&conn) {
-        for s in &snap.ai_sessions {
+        for raw in &snap.ai_sessions {
+            // 时间统一成 UTC 再与本地记录比较（旧客户端上传的格式不一）
+            let mut normalized = raw.clone();
+            normalized.started_at = canonical_utc(&raw.started_at);
+            normalized.ended_at = canonical_utc(&raw.ended_at);
+            let s = &normalized;
             let resolved_pid = s
                 .project_github_repo
                 .as_deref()
@@ -1165,6 +1234,7 @@ mod tests {
                 dialogue_blob_key: Some("blobs/sessions/claude-abc.kfsess".into()),
                 dialogue_content_hash: Some("hash-a".into()),
             }],
+            merged_projects: Default::default(),
         };
 
         let local = KeepFlowSyncSnapshot {
@@ -1223,6 +1293,7 @@ mod tests {
                 dialogue_blob_key: Some("blobs/sessions/antigravity-def.kfsess".into()),
                 dialogue_content_hash: Some("hash-b".into()),
             }],
+            merged_projects: Default::default(),
         };
 
         let merged_bytes = merge_sync_snapshots(

@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
   FolderGit2,
   GitPullRequest,
-  LayoutDashboard,
   MessageSquareText,
+  Sunrise,
 } from "lucide-react";
 import {
   applySuiteAppearance,
@@ -69,12 +69,20 @@ export function App() {
   const [dashboard, setDashboard] = useState<DashboardOverview | null>(null);
   const [projects, setProjects] = useState<ProjectCardView[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState<ProjectWorkspaceDetail | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const workspaceProjectId = selectedWorkspace?.card.project.id ?? null;
+
+  // 换页面、进出项目详情时回到顶部，避免停在上一页的滚动位置
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [view, workspaceProjectId]);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
 
   // Drawers & Modals
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [sessionSearchSignal, setSessionSearchSignal] = useState(0);
   const [activePr, setActivePr] = useState<GhPrRecord | null>(null);
   const [activeIssue, setActiveIssue] = useState<GhIssueRecord | null>(null);
   const [createIssueState, setCreateIssueState] = useState<{
@@ -229,6 +237,7 @@ export function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setView("sessions");
+        setSessionSearchSignal((n) => n + 1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -274,7 +283,7 @@ export function App() {
           <nav className="flow-nav" aria-label="主导航">
             {(
               [
-                ["overview", "总览", LayoutDashboard, 0],
+                ["overview", "今日", Sunrise, 0],
                 ["projects", "项目", FolderGit2, dashboard?.dirtyProjects ?? 0],
                 ["sessions", "会话", MessageSquareText, 0],
                 ["collab", "协作", GitPullRequest, totalOpenCollab],
@@ -342,26 +351,31 @@ export function App() {
           </div>
         </aside>
 
-        <main className="flow-main">
+        <main className="flow-main" ref={mainRef}>
           {isTauriRuntime() && <UpdatePrompt api={flowUpdateApi} appName="知脉" />}
 
           {view === "overview" && (
             <OverviewView
               data={dashboard}
+              projects={projects}
+              refreshToken={refreshToken}
               scanning={scanning}
               privacyMasked={privacyMasked}
               onScanAll={() => void handleScanAll(false)}
-              onOpenNewIssue={() => setCreateIssueState({ open: true })}
               onOpenNewNote={() => setNoteEditorState({ open: true })}
               onOpenProject={(pid) => void openProjectWorkspace(pid)}
               onOpenSession={(sid) => setActiveSessionId(sid)}
+              onGoSessions={() => setView("sessions")}
               onGoCollab={() => setView("collab")}
+              onOpenGithubSettings={() => setSettingsState({ open: true, tab: "github" })}
+              onToast={showToast}
             />
           )}
 
           {view === "projects" && (
             <ProjectsView
               projects={projects}
+              ownerLogin={dashboard?.githubAuth.username ?? null}
               selectedWorkspace={selectedWorkspace}
               loadingWorkspace={loadingWorkspace}
               privacyMasked={privacyMasked}
@@ -395,7 +409,16 @@ export function App() {
               onOpenCreatePr={(pid) => setCreatePrState({ open: true, projectId: pid })}
               onOpenIssueDetail={(issue) => setActiveIssue(issue)}
               onOpenPrDetail={(pr) => setActivePr(pr)}
-              onOpenNoteEditor={(pid) => setNoteEditorState({ open: true, projectId: pid })}
+              onOpenNoteEditor={(pid, note) => setNoteEditorState({ open: true, projectId: pid, note })}
+              onMergeProjects={async (ids) => {
+                try {
+                  const kept = await flowApi.mergeProjects(ids);
+                  await loadCoreData();
+                  showToast(`已合并为一个项目：${kept.name}`);
+                } catch (e) {
+                  showToast(String(e), true);
+                }
+              }}
               onToast={showToast}
             />
           )}
@@ -403,10 +426,16 @@ export function App() {
           {view === "sessions" && (
             <SessionsView
               projects={projects}
+              aiSources={dashboard?.aiSources ?? []}
               privacyMasked={privacyMasked}
               refreshToken={refreshToken}
-              onOpenSession={(sid) => setActiveSessionId(sid)}
+              searchFocusSignal={sessionSearchSignal}
+              onOpenProject={(pid) => void openProjectWorkspace(pid)}
+              onCreateIssueFromSession={(pid, title, body) =>
+                setCreateIssueState({ open: true, projectId: pid, title, body })
+              }
               onRescanSessions={() => handleScanAll(true)}
+              onToast={showToast}
             />
           )}
 
@@ -428,8 +457,11 @@ export function App() {
           {view === "review" && (
             <ReviewView
               projects={projects}
+              heatmap={dashboard?.heatmap ?? []}
               privacyMasked={privacyMasked}
               refreshToken={refreshToken}
+              onOpenProject={(pid) => void openProjectWorkspace(pid)}
+              onOpenSession={(sid) => setActiveSessionId(sid)}
               onOpenNoteEditor={(pid, note) =>
                 setNoteEditorState({ open: true, projectId: pid, note })
               }
@@ -454,6 +486,10 @@ export function App() {
         sessionId={activeSessionId}
         privacyMasked={privacyMasked}
         onClose={() => setActiveSessionId(null)}
+        onOpenProject={(pid) => {
+          setActiveSessionId(null);
+          void openProjectWorkspace(pid);
+        }}
         onCreateIssueFromSession={(pid, title, body) => {
           setActiveSessionId(null);
           setCreateIssueState({ open: true, projectId: pid, title, body });

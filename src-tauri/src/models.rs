@@ -87,7 +87,18 @@ pub struct ProjectCardView {
     pub checklist_total: i32,
     pub computed_progress: i32,
     pub sparkline_7d: Vec<i32>,
+    /// 近 30 天每天的提交 + 会话数，最后一项是今天
+    pub sparkline_30d: Vec<i32>,
+    /// 各 AI 来源的会话总数（不含子代理），按数量从多到少
+    pub ai_source_counts: Vec<ProjectSourceCount>,
     pub last_activity_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSourceCount {
+    pub source: String,
+    pub count: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,7 +120,11 @@ pub struct AiSessionSummary {
     pub parent_session_id: Option<String>,
     pub child_count: i32,
     pub title: String,
+    /// 最后一条成形的回答（末答）。
     pub summary: String,
+    /// 第一条真正的提问（首问）；标题是自定义标题或生成标题时，靠它看出最初问了什么。
+    #[serde(default)]
+    pub first_prompt: String,
     pub cwd: String,
     pub git_branch: Option<String>,
     pub model: Option<String>,

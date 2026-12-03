@@ -1,6 +1,6 @@
 use crate::models::*;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Local, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS ai_sessions (
     origin_machine_name TEXT NOT NULL DEFAULT '',
     dialogue_blob_key TEXT,
     dialogue_content_hash TEXT,
+    first_prompt TEXT NOT NULL DEFAULT '',
     UNIQUE(source, external_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON ai_sessions(project_id, ended_at DESC);
@@ -325,6 +326,56 @@ pub fn day_key_from_iso(iso: &str) -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 
+const CANONICAL_TS_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
+
+/// 统一的时间戳写法：UTC、毫秒、以 Z 结尾，例如 `2026-12-03T03:49:14.560Z`。
+/// 各来源原本混着 `+08:00`、`Z`、空格分隔的 Antigravity 格式，字符串比较会排错先后；
+/// 统一成定长的 UTC 后，`ORDER BY`、`MAX()` 和字符串比较都与真实时间一致。
+/// 解析不了的值原样返回。
+pub fn canonical_utc(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    // chrono 的 RFC 3339 解析同时接受 `T` 和空格分隔
+    if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
+        return dt.with_timezone(&Utc).format(CANONICAL_TS_FORMAT).to_string();
+    }
+    let replaced = t.replacen(' ', "T", 1);
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"] {
+        // 没带时区的时间按 UTC 理解
+        if let Ok(n) = NaiveDateTime::parse_from_str(&replaced, fmt) {
+            return n.and_utc().format(CANONICAL_TS_FORMAT).to_string();
+        }
+    }
+    t.to_string()
+}
+
+pub fn canonical_utc_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(canonical_utc).filter(|s| !s.is_empty())
+}
+
+pub fn now_utc_iso() -> String {
+    Utc::now().format(CANONICAL_TS_FORMAT).to_string()
+}
+
+/// 取两个时间里较晚的一个；能解析就按真实时间比较，否则退回字符串比较。
+fn later_ts(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let pa = DateTime::parse_from_rfc3339(&a).ok();
+            let pb = DateTime::parse_from_rfc3339(&b).ok();
+            let a_wins = match (pa, pb) {
+                (Some(x), Some(y)) => x >= y,
+                _ => a >= b,
+            };
+            Some(if a_wins { a } else { b })
+        }
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
 pub fn make_slug(name: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -394,7 +445,8 @@ fn load_or_create_machine_id(root_dir: &Path) -> Result<String> {
     Ok(id)
 }
 
-const SESSION_INDEX_SCHEMA_VERSION: i32 = 3;
+// v4：摘要改为「末答」、新增 first_prompt，需要重扫一遍本地会话文件
+const SESSION_INDEX_SCHEMA_VERSION: i32 = 4;
 
 fn migrate_schema(conn: &Connection, machine_id: &str, default_dev_name: &str) -> Result<()> {
     let mut existing_cols = BTreeSet::new();
@@ -438,6 +490,12 @@ fn migrate_schema(conn: &Connection, machine_id: &str, default_dev_name: &str) -
             [],
         )?;
     }
+    if !existing_cols.contains("first_prompt") {
+        conn.execute(
+            "ALTER TABLE ai_sessions ADD COLUMN first_prompt TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
 
     // Backfill origin_machine_id / origin_machine_name on existing local rows without forcing a rescan
     let _ = conn.execute(
@@ -467,6 +525,82 @@ fn migrate_schema(conn: &Connection, machine_id: &str, default_dev_name: &str) -
             params![SESSION_INDEX_SCHEMA_VERSION.to_string(), now],
         )?;
     }
+
+    let ts_ver: i32 = conn
+        .query_row(
+            "SELECT value FROM kv_settings WHERE key = 'timestamp_format_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+    if ts_ver < TIMESTAMP_FORMAT_VERSION {
+        normalize_stored_timestamps(conn)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings(key, value, updated_at)
+             VALUES('timestamp_format_version', ?1, ?2)",
+            params![TIMESTAMP_FORMAT_VERSION.to_string(), now_utc_iso()],
+        )?;
+    }
+    Ok(())
+}
+
+const TIMESTAMP_FORMAT_VERSION: i32 = 1;
+
+/// 一次性把库里已有的会话、提交时间统一成 canonical_utc 的写法。
+fn normalize_stored_timestamps(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        let rows: Vec<(String, String, String)> = {
+            let mut st = tx.prepare("SELECT id, started_at, ended_at FROM ai_sessions")?;
+            let mapped = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            mapped.flatten().collect()
+        };
+        let mut up =
+            tx.prepare("UPDATE ai_sessions SET started_at = ?2, ended_at = ?3 WHERE id = ?1")?;
+        for (id, started, ended) in rows {
+            let (cs, ce) = (canonical_utc(&started), canonical_utc(&ended));
+            if cs != started || ce != ended {
+                up.execute(params![id, cs, ce])?;
+            }
+        }
+    }
+    {
+        let rows: Vec<(String, String, String)> = {
+            let mut st = tx.prepare("SELECT project_id, hash, committed_at FROM git_commits_cache")?;
+            let mapped = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            mapped.flatten().collect()
+        };
+        let mut up = tx.prepare(
+            "UPDATE git_commits_cache SET committed_at = ?3 WHERE project_id = ?1 AND hash = ?2",
+        )?;
+        for (pid, hash, at) in rows {
+            let c = canonical_utc(&at);
+            if c != at {
+                up.execute(params![pid, hash, c])?;
+            }
+        }
+    }
+    {
+        let rows: Vec<(String, Option<String>, String)> = {
+            let mut st =
+                tx.prepare("SELECT project_id, last_commit_at, checked_at FROM git_status_snapshot")?;
+            let mapped = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            mapped.flatten().collect()
+        };
+        let mut up = tx.prepare(
+            "UPDATE git_status_snapshot SET last_commit_at = ?2, checked_at = ?3 WHERE project_id = ?1",
+        )?;
+        for (pid, last, checked) in rows {
+            up.execute(params![
+                pid,
+                canonical_utc_opt(last.as_deref()),
+                canonical_utc(&checked)
+            ])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -593,34 +727,48 @@ impl Store {
     pub fn upsert_project(&self, input: UpsertProjectInput) -> Result<ProjectRecord> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
-        let existing_id = if let Some(ref id) = input.id {
-            Some(id.clone())
-        } else if let Some(ref repo) = input.github_repo {
-            let trimmed = repo.trim();
-            if !trimmed.is_empty() {
-                conn.query_row(
+        // 先按 id，再按 GitHub 仓库，最后按本机目录找已有项目。
+        // 仓库没对上时也要再按目录找一次：先扫到本地目录、后来才加上远端的项目，
+        // 以前会因此被建成第二个同名项目。
+        let by_repo = || -> Result<Option<String>> {
+            let Some(repo) = input.github_repo.as_deref().map(str::trim) else {
+                return Ok(None);
+            };
+            if repo.is_empty() {
+                return Ok(None);
+            }
+            Ok(conn
+                .query_row(
                     "SELECT id FROM projects WHERE lower(github_repo) = lower(?1)",
-                    [trimmed],
+                    [repo],
                     |r| r.get::<_, String>(0),
                 )
-                .optional()?
-            } else {
-                None
-            }
-        } else if let Some(ref lp) = input.local_path {
+                .optional()?)
+        };
+        let by_path = || -> Result<Option<String>> {
+            let Some(lp) = input.local_path.as_deref() else {
+                return Ok(None);
+            };
             let norm = normalize_path_key(lp);
-            if !norm.is_empty() {
-                conn.query_row(
-                    "SELECT project_id FROM project_path_bindings WHERE machine_id = ?1 AND normalized_path = ?2",
+            if norm.is_empty() {
+                return Ok(None);
+            }
+            Ok(conn
+                .query_row(
+                    "SELECT project_id FROM project_path_bindings
+                     WHERE machine_id = ?1 AND normalized_path = ?2
+                     ORDER BY is_primary DESC LIMIT 1",
                     params![self.machine_id, norm],
                     |r| r.get::<_, String>(0),
                 )
-                .optional()?
-            } else {
-                None
-            }
-        } else {
-            None
+                .optional()?)
+        };
+        let existing_id = match input.id.clone() {
+            Some(id) => Some(id),
+            None => match by_repo()? {
+                Some(id) => Some(id),
+                None => by_path()?,
+            },
         };
 
         let project_id = if let Some(id) = existing_id {
@@ -742,6 +890,41 @@ impl Store {
         Ok(())
     }
 
+    /// 把几个指向同一目录的项目合成一个。保留顺序：绑了 GitHub 仓库的、会话多的、建得早的。
+    pub fn merge_projects(&self, project_ids: &[String]) -> Result<ProjectRecord> {
+        let conn = self.conn.lock().unwrap();
+        let mut candidates: Vec<(ProjectRecord, i64)> = Vec::new();
+        for id in project_ids {
+            if candidates.iter().any(|(p, _)| &p.id == id) {
+                continue;
+            }
+            if let Some(p) = read_project_by_id(&conn, id)? {
+                let sessions: i64 = conn.query_row(
+                    "SELECT COUNT(1) FROM ai_sessions WHERE project_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                candidates.push((p, sessions));
+            }
+        }
+        if candidates.len() < 2 {
+            anyhow::bail!("至少需要两个存在的项目才能合并");
+        }
+        candidates.sort_by(|(a, sa), (b, sb)| {
+            let ra = a.github_repo.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+            let rb = b.github_repo.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+            rb.cmp(&ra)
+                .then_with(|| sb.cmp(sa))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
+        let keep_id = candidates[0].0.id.clone();
+        for (p, _) in candidates.iter().skip(1) {
+            merge_projects_on_conn(&conn, &keep_id, &p.id)?;
+        }
+        read_project_by_id(&conn, &keep_id)?
+            .ok_or_else(|| anyhow::anyhow!("合并后读取项目失败"))
+    }
+
     pub fn get_project(&self, project_id: &str) -> Result<Option<ProjectRecord>> {
         let conn = self.conn.lock().unwrap();
         read_project_by_id(&conn, project_id)
@@ -806,8 +989,8 @@ impl Store {
                 dirty_json,
                 snap.last_commit_hash,
                 snap.last_commit_subject,
-                snap.last_commit_at,
-                snap.checked_at,
+                canonical_utc_opt(snap.last_commit_at.as_deref()),
+                canonical_utc(&snap.checked_at),
             ],
         )?;
         Ok(())
@@ -832,7 +1015,7 @@ impl Store {
                     c.hash,
                     c.short_hash,
                     c.author,
-                    c.committed_at,
+                    canonical_utc(&c.committed_at),
                     day_key,
                     c.subject,
                     c.additions,
@@ -923,9 +1106,11 @@ impl Store {
             session.origin_machine_name.trim()
         };
 
+        let started_at = canonical_utc(&session.started_at);
+        let ended_at = canonical_utc(&session.ended_at);
         let conn = self.conn.lock().unwrap();
         let norm_cwd = normalize_path_key(&session.cwd);
-        let day_key = day_key_from_iso(&session.ended_at);
+        let day_key = day_key_from_iso(&ended_at);
         let files_json = serde_json::to_string(&session.modified_files)?;
         let artifacts_json = serde_json::to_string(&session.artifacts)?;
 
@@ -936,13 +1121,14 @@ impl Store {
                 git_branch, model, turn_count, token_input, token_cache_read,
                 token_cache_write, token_output,
                 modified_files_json, artifacts_json, started_at, ended_at, day_key, raw_file_path,
-                origin_machine_id, origin_machine_name
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
+                origin_machine_id, origin_machine_name, first_prompt
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
              ON CONFLICT(source, external_id) DO UPDATE SET
                 project_id = COALESCE(excluded.project_id, ai_sessions.project_id),
                 parent_session_id = excluded.parent_session_id,
                 title = excluded.title,
                 summary = excluded.summary,
+                first_prompt = excluded.first_prompt,
                 searchable_body = excluded.searchable_body,
                 cwd = excluded.cwd,
                 normalized_cwd = excluded.normalized_cwd,
@@ -981,12 +1167,13 @@ impl Store {
                 session.token_output,
                 files_json,
                 artifacts_json,
-                session.started_at,
-                session.ended_at,
+                started_at,
+                ended_at,
                 day_key,
                 session.raw_file_path,
                 origin_mid,
                 origin_mname,
+                session.first_prompt,
             ],
         )?;
 
@@ -1464,7 +1651,7 @@ impl Store {
                     s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
                     s.modified_files_json, s.artifacts_json,
                     s.started_at, s.ended_at, s.raw_file_path,
-                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key, s.first_prompt
              FROM ai_sessions s
              LEFT JOIN projects p ON p.id = s.project_id
              WHERE s.parent_session_id IS NULL",
@@ -1509,7 +1696,7 @@ impl Store {
                         s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
                         s.modified_files_json, s.artifacts_json,
                         s.started_at, s.ended_at, s.raw_file_path,
-                        s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+                        s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key, s.first_prompt
                  FROM ai_sessions s
                  LEFT JOIN projects p ON p.id = s.project_id
                  WHERE s.id = ?1",
@@ -1592,7 +1779,7 @@ impl Store {
                     s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
                     s.modified_files_json, s.artifacts_json,
                     s.started_at, s.ended_at, s.raw_file_path,
-                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key,
+                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key, s.first_prompt,
                     c.file_mtime_ms, c.file_size, c.content_hash, c.blob_key
              FROM ai_sessions s
              LEFT JOIN projects p ON p.id = s.project_id
@@ -1603,10 +1790,10 @@ impl Store {
         let rows = stmt.query_map([], |r| {
             let summary = map_session_row(r)?;
             let cursor = match (
-                r.get::<_, Option<i64>>(24)?,
                 r.get::<_, Option<i64>>(25)?,
-                r.get::<_, Option<String>>(26)?,
+                r.get::<_, Option<i64>>(26)?,
                 r.get::<_, Option<String>>(27)?,
+                r.get::<_, Option<String>>(28)?,
             ) {
                 (Some(m), Some(sz), Some(h), Some(k)) => Some((m, sz, h, k)),
                 _ => None,
@@ -1647,7 +1834,7 @@ impl Store {
                     s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
                     s.modified_files_json, s.artifacts_json,
                     s.started_at, s.ended_at, s.raw_file_path,
-                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key, s.first_prompt
              FROM ai_sessions s
              LEFT JOIN projects p ON p.id = s.project_id
              WHERE s.parent_session_id = ?1
@@ -1732,7 +1919,7 @@ impl Store {
                     s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
                     s.modified_files_json, s.artifacts_json,
                     s.started_at, s.ended_at, s.raw_file_path,
-                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key, s.first_prompt
              FROM ai_sessions s
              LEFT JOIN projects p ON p.id = s.project_id
              WHERE s.project_id = ?1 AND s.parent_session_id IS NULL
@@ -1925,7 +2112,7 @@ impl Store {
                     severity: "warn".to_string(),
                     project_id: pr.project_id.clone(),
                     project_name: pr.project_name.clone(),
-                    title: format!("PR #{} CI 检查未通过", pr.number),
+                    title: format!("PR #{} CI 未通过", pr.number),
                     detail: pr.title.clone(),
                 });
             } else {
@@ -1943,9 +2130,9 @@ impl Store {
                         "PR #{} {}",
                         pr.number,
                         if pr.ci_status == "success" {
-                            "CI 已通过 · 等待合并"
+                            "待合并"
                         } else {
-                            "等待审阅"
+                            "待审阅"
                         }
                     ),
                     detail: pr.title.clone(),
@@ -1964,7 +2151,7 @@ impl Store {
                         severity: "warn".to_string(),
                         project_id: card.project.id.clone(),
                         project_name: card.project.name.clone(),
-                        title: format!("工作区有 {} 项未提交改动", dirty),
+                        title: format!("{} 处未提交改动", dirty),
                         detail: format!("分支 {}", g.branch),
                     });
                 } else if g.ahead > 0 {
@@ -1974,7 +2161,7 @@ impl Store {
                         severity: "info".to_string(),
                         project_id: card.project.id.clone(),
                         project_name: card.project.name.clone(),
-                        title: format!("领先远端 {} 个提交待推送", g.ahead),
+                        title: format!("{} 个提交未推送", g.ahead),
                         detail: format!("分支 {}", g.branch),
                     });
                 }
@@ -1990,7 +2177,7 @@ impl Store {
                                 severity: "info".to_string(),
                                 project_id: card.project.id.clone(),
                                 project_name: card.project.name.clone(),
-                                title: format!("已安静 {} 天未推进", idle_days),
+                                title: format!("{} 天未推进", idle_days),
                                 detail: "可查看上次停在哪，或转为维护/搁置".to_string(),
                             });
                         }
@@ -1998,7 +2185,8 @@ impl Store {
                 }
             }
         }
-        attention.truncate(10);
+        // 今日页按项目合并展示，这里不再截断到 10 条，避免同一项目的提醒被截掉一半
+        attention.truncate(60);
 
         // Recent global events
         let mut recent_commits = Vec::new();
@@ -2023,7 +2211,7 @@ impl Store {
                         s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
                         s.modified_files_json, s.artifacts_json,
                         s.started_at, s.ended_at, s.raw_file_path,
-                        s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+                        s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key, s.first_prompt
                  FROM ai_sessions s
                  LEFT JOIN projects p ON p.id = s.project_id
                  WHERE s.parent_session_id IS NULL
@@ -2127,7 +2315,7 @@ impl Store {
                         s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
                         s.modified_files_json, s.artifacts_json,
                         s.started_at, s.ended_at, s.raw_file_path,
-                        s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key
+                        s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key, s.first_prompt
                  FROM ai_sessions s
                  LEFT JOIN projects p ON p.id = s.project_id
                  WHERE s.parent_session_id IS NULL AND s.day_key = ?1
@@ -2641,6 +2829,159 @@ fn read_project_by_id(conn: &Connection, id: &str) -> Result<Option<ProjectRecor
     .map_err(Into::into)
 }
 
+const MERGED_PROJECTS_KEY: &str = "merged_project_ids";
+
+/// 已合并掉的项目：被并掉的 id → 保留的 id。随同步快照传到其他机器，
+/// 避免云端旧快照把并掉的项目再插回来。
+pub fn read_merged_project_map(conn: &Connection) -> BTreeMap<String, String> {
+    conn.query_row(
+        "SELECT value FROM kv_settings WHERE key = ?1",
+        [MERGED_PROJECTS_KEY],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|raw| serde_json::from_str(&raw).ok())
+    .unwrap_or_default()
+}
+
+pub fn write_merged_project_map(conn: &Connection, map: &BTreeMap<String, String>) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO kv_settings(key, value, updated_at) VALUES(?1, ?2, ?3)",
+        params![MERGED_PROJECTS_KEY, serde_json::to_string(map)?, now_utc_iso()],
+    )?;
+    Ok(())
+}
+
+/// 沿着合并链找到最终保留的项目 id（A 并入 B、B 又并入 C 时返回 C）。
+pub fn resolve_merged_project(map: &BTreeMap<String, String>, id: &str) -> String {
+    let mut cur = id.to_string();
+    for _ in 0..16 {
+        match map.get(&cur) {
+            Some(next) if next != &cur => cur = next.clone(),
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// 把 drop_id 项目的全部数据并入 keep_id，然后删掉 drop_id。
+/// 只用 `conn` 上的普通语句，同步时用的独立连接（没开外键级联）也能用。
+pub fn merge_projects_on_conn(conn: &Connection, keep_id: &str, drop_id: &str) -> Result<()> {
+    if keep_id == drop_id {
+        return Ok(());
+    }
+    let Some(keep) = read_project_by_id(conn, keep_id)? else {
+        anyhow::bail!("要保留的项目不存在");
+    };
+    let Some(drop) = read_project_by_id(conn, drop_id)? else {
+        return Ok(());
+    };
+
+    let tx = conn.unchecked_transaction()?;
+
+    // 目录绑定：并过来的先记成别名，同一路径已存在的跳过
+    tx.execute(
+        "UPDATE OR IGNORE project_path_bindings SET project_id = ?1, is_primary = 0, is_alias = 1
+         WHERE project_id = ?2",
+        params![keep_id, drop_id],
+    )?;
+    tx.execute(
+        "DELETE FROM project_path_bindings WHERE project_id = ?1",
+        [drop_id],
+    )?;
+    // 保留项目在某台机器上还没有主目录时，把并过来的目录升为主目录
+    let orphan_machines: Vec<String> = {
+        let mut st = tx.prepare(
+            "SELECT DISTINCT machine_id FROM project_path_bindings b
+             WHERE b.project_id = ?1 AND NOT EXISTS (
+                SELECT 1 FROM project_path_bindings p
+                WHERE p.project_id = ?1 AND p.machine_id = b.machine_id AND p.is_primary = 1
+             )",
+        )?;
+        let rows = st.query_map([keep_id], |r| r.get::<_, String>(0))?;
+        rows.flatten().collect()
+    };
+    for mid in orphan_machines {
+        tx.execute(
+            "UPDATE project_path_bindings SET is_primary = 1, is_alias = 0
+             WHERE id = (SELECT id FROM project_path_bindings
+                         WHERE project_id = ?1 AND machine_id = ?2 LIMIT 1)",
+            params![keep_id, mid],
+        )?;
+    }
+
+    // 以 (project_id, …) 为主键的缓存：保留方已有的同键记录优先，其余搬过去
+    for table in [
+        "git_status_snapshot",
+        "git_commits_cache",
+        "session_commit_links",
+        "gh_issues_cache",
+        "gh_prs_cache",
+        "gh_milestones_cache",
+        "gh_releases_cache",
+    ] {
+        tx.execute(
+            &format!("UPDATE OR IGNORE {table} SET project_id = ?1 WHERE project_id = ?2"),
+            params![keep_id, drop_id],
+        )?;
+        tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [drop_id])?;
+    }
+    for table in ["ai_sessions", "dev_notes", "checklist_items"] {
+        tx.execute(
+            &format!("UPDATE {table} SET project_id = ?1 WHERE project_id = ?2"),
+            params![keep_id, drop_id],
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE projects SET
+            github_repo = COALESCE(github_repo, ?2),
+            default_branch = COALESCE(default_branch, ?3),
+            description = CASE WHEN trim(description) = '' THEN ?4 ELSE description END,
+            group_name = CASE WHEN group_name = '默认分组' THEN ?5 ELSE group_name END,
+            pinned = MAX(pinned, ?6),
+            created_at = MIN(created_at, ?7),
+            updated_at = ?8
+         WHERE id = ?1",
+        params![
+            keep_id,
+            drop.github_repo,
+            drop.default_branch,
+            drop.description,
+            drop.group_name,
+            if drop.pinned { 1 } else { 0 },
+            drop.created_at,
+            now_utc_iso(),
+        ],
+    )?;
+    tx.execute("DELETE FROM projects WHERE id = ?1", [drop_id])?;
+
+    // keepflow-2 并掉 keepflow 后，把干净的 slug 接过来
+    if let Some(rest) = keep.slug.strip_prefix(&format!("{}-", drop.slug)) {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            tx.execute(
+                "UPDATE projects SET slug = ?2 WHERE id = ?1",
+                params![keep_id, drop.slug],
+            )?;
+        }
+    }
+
+    let mut map = read_merged_project_map(&tx);
+    for v in map.values_mut() {
+        if v == drop_id {
+            *v = keep_id.to_string();
+        }
+    }
+    map.insert(drop_id.to_string(), keep_id.to_string());
+    map.remove(keep_id);
+    write_merged_project_map(&tx, &map)?;
+
+    tx.commit()?;
+    Ok(())
+}
+
 fn read_all_projects(conn: &Connection) -> Result<Vec<ProjectRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, slug, name, description, group_name, lifecycle_status,
@@ -2771,6 +3112,7 @@ fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AiSessionSummary> 
     let origin_machine_id: String = r.get(21)?;
     let origin_machine_name: String = r.get(22)?;
     let dialogue_blob_key: Option<String> = r.get(23)?;
+    let first_prompt: String = r.get::<_, Option<String>>(24)?.unwrap_or_default();
     let is_local = !raw_file_path.trim().is_empty() && Path::new(&raw_file_path).is_file();
     let has_cloud_dialogue = dialogue_blob_key
         .as_deref()
@@ -2795,6 +3137,7 @@ fn map_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AiSessionSummary> 
         child_count: 0,
         title: r.get(6)?,
         summary: r.get(7)?,
+        first_prompt,
         cwd: r.get(8)?,
         git_branch: r.get(9)?,
         model: r.get(10)?,
@@ -3082,6 +3425,7 @@ fn build_all_project_cards(conn: &Connection, machine_id: &str) -> Result<Vec<Pr
     let projects = read_all_projects(conn)?;
     let today = Local::now().date_naive();
     let d7 = (today - Duration::days(6)).format("%Y-%m-%d").to_string();
+    let d30 = (today - Duration::days(29)).format("%Y-%m-%d").to_string();
     let mut out = Vec::with_capacity(projects.len());
 
     for project in projects {
@@ -3125,12 +3469,19 @@ fn build_all_project_cards(conn: &Connection, machine_id: &str) -> Result<Vec<Pr
             .unwrap_or(0);
 
         let mut src_stmt = conn.prepare(
-            "SELECT DISTINCT source FROM ai_sessions WHERE project_id = ?1 AND parent_session_id IS NULL ORDER BY source ASC",
+            "SELECT source, COUNT(1) FROM ai_sessions WHERE project_id = ?1 AND parent_session_id IS NULL GROUP BY source ORDER BY COUNT(1) DESC, source ASC",
         )?;
-        let ai_sources: Vec<String> = src_stmt
-            .query_map([&pid], |r| r.get::<_, String>(0))?
+        let ai_source_counts: Vec<ProjectSourceCount> = src_stmt
+            .query_map([&pid], |r| {
+                Ok(ProjectSourceCount {
+                    source: r.get::<_, String>(0)?,
+                    count: r.get::<_, i32>(1)?,
+                })
+            })?
             .flatten()
             .collect();
+        let mut ai_sources: Vec<String> = ai_source_counts.iter().map(|c| c.source.clone()).collect();
+        ai_sources.sort();
 
         let (checklist_done, checklist_total): (i32, i32) = conn
             .query_row(
@@ -3162,14 +3513,14 @@ fn build_all_project_cards(conn: &Connection, machine_id: &str) -> Result<Vec<Pr
             }
         };
 
-        // 7-day sparkline
+        // 30-day activity (commits + top-level sessions per day); the 7-day sparkline is its tail
         let mut day_counts: HashMap<String, i32> = HashMap::new();
         {
             let mut s = conn.prepare(
                 "SELECT day_key, COUNT(1) FROM git_commits_cache WHERE project_id = ?1 AND day_key >= ?2 GROUP BY day_key",
             )?;
             for (d, c) in s
-                .query_map(params![&pid, &d7], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .query_map(params![&pid, &d30], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
                 .flatten()
             {
                 *day_counts.entry(d).or_insert(0) += c;
@@ -3180,17 +3531,18 @@ fn build_all_project_cards(conn: &Connection, machine_id: &str) -> Result<Vec<Pr
                 "SELECT day_key, COUNT(1) FROM ai_sessions WHERE project_id = ?1 AND parent_session_id IS NULL AND day_key >= ?2 GROUP BY day_key",
             )?;
             for (d, c) in s
-                .query_map(params![&pid, &d7], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+                .query_map(params![&pid, &d30], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
                 .flatten()
             {
                 *day_counts.entry(d).or_insert(0) += c;
             }
         }
-        let mut sparkline_7d = Vec::with_capacity(7);
-        for offset in (0..7).rev() {
+        let mut sparkline_30d = Vec::with_capacity(30);
+        for offset in (0..30).rev() {
             let d = (today - Duration::days(offset)).format("%Y-%m-%d").to_string();
-            sparkline_7d.push(*day_counts.get(&d).unwrap_or(&0));
+            sparkline_30d.push(*day_counts.get(&d).unwrap_or(&0));
         }
+        let sparkline_7d = sparkline_30d[23..].to_vec();
 
         let last_session_at: Option<String> = conn
             .query_row(
@@ -3201,12 +3553,7 @@ fn build_all_project_cards(conn: &Connection, machine_id: &str) -> Result<Vec<Pr
             .ok()
             .flatten();
         let last_commit_at = git.as_ref().and_then(|g| g.last_commit_at.clone());
-        let last_activity_at = match (last_commit_at, last_session_at) {
-            (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let last_activity_at = later_ts(last_commit_at, last_session_at);
 
         out.push(ProjectCardView {
             project,
@@ -3223,6 +3570,8 @@ fn build_all_project_cards(conn: &Connection, machine_id: &str) -> Result<Vec<Pr
             checklist_total,
             computed_progress,
             sparkline_7d,
+            sparkline_30d,
+            ai_source_counts,
             last_activity_at,
         });
     }
@@ -3490,6 +3839,127 @@ mod tests {
     use super::*;
 
     #[test]
+    fn canonical_utc_unifies_mixed_timestamp_formats() {
+        assert_eq!(canonical_utc("2026-12-03T11:48:20+08:00"), "2026-12-03T03:48:20.000Z");
+        assert_eq!(
+            canonical_utc("2026-12-03 03:49:14.5607712+00:00"),
+            "2026-12-03T03:49:14.560Z"
+        );
+        assert_eq!(canonical_utc("2026-12-03T07:27:46.930Z"), "2026-12-03T07:27:46.930Z");
+        assert_eq!(canonical_utc("2026-12-03T02:32:22"), "2026-12-03T02:32:22.000Z");
+        assert_eq!(canonical_utc("not a time"), "not a time");
+        // 统一之后字符串先后与真实时间一致
+        assert!(canonical_utc("2026-12-03T11:48:20+08:00") < canonical_utc("2026-12-03T07:27:46.930Z"));
+        assert_eq!(
+            later_ts(
+                Some("2026-12-03T11:48:20+08:00".into()),
+                Some("2026-12-03T07:27:46.930Z".into())
+            )
+            .as_deref(),
+            Some("2026-12-03T07:27:46.930Z")
+        );
+    }
+
+    #[test]
+    fn merges_duplicate_projects_into_the_one_with_a_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_dir(dir.path().to_path_buf()).unwrap();
+        let local_only = store
+            .upsert_project(UpsertProjectInput {
+                id: None,
+                name: "KeepFlow".into(),
+                description: Some("知脉".into()),
+                group_name: Some("知系套件".into()),
+                lifecycle_status: None,
+                github_repo: None,
+                local_path: Some(r"P:\github\KeepFlow".into()),
+                alias_paths: None,
+                progress_mode: None,
+                progress_value: None,
+                pinned: None,
+            })
+            .unwrap();
+        // 模拟旧版本留下的数据：同一目录又建了一个带仓库的项目
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO projects(id, slug, name, github_repo, created_at, updated_at)
+                 VALUES('p2', 'keepflow-2', 'KeepFlow', 'gameknife/KeepFlow', '2026-12-03T03:54:36Z', '2026-12-03T03:54:36Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO project_path_bindings(id, project_id, machine_id, local_path, normalized_path, is_primary, is_alias)
+                 VALUES('b2', 'p2', ?1, 'P:/github/KeepFlow', 'p:/github/keepflow', 1, 0)",
+                [&store.machine_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO checklist_items(id, project_id, text, updated_at) VALUES('c1', ?1, '待办', '2026-12-03T00:00:00Z')",
+                [&local_only.id],
+            )
+            .unwrap();
+        }
+        let kept = store
+            .merge_projects(&[local_only.id.clone(), "p2".to_string()])
+            .unwrap();
+        assert_eq!(kept.id, "p2");
+        assert_eq!(kept.slug, "keepflow");
+        assert_eq!(kept.group_name, "知系套件");
+        assert_eq!(kept.description, "知脉");
+        let conn = store.conn.lock().unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(1) FROM projects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        let moved: String = conn
+            .query_row("SELECT project_id FROM checklist_items WHERE id = 'c1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(moved, "p2");
+        let bindings: i64 = conn
+            .query_row("SELECT COUNT(1) FROM project_path_bindings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bindings, 1);
+        let map = read_merged_project_map(&conn);
+        assert_eq!(map.get(&local_only.id).map(String::as_str), Some("p2"));
+        drop(conn);
+
+        // 根因：目录已绑定、仓库是新加的，扫描时应更新原项目而不是再建一个
+        let scanned = store
+            .upsert_project(UpsertProjectInput {
+                id: None,
+                name: "Tool".into(),
+                description: None,
+                group_name: None,
+                lifecycle_status: None,
+                github_repo: None,
+                local_path: Some(r"P:\github\Tool".into()),
+                alias_paths: None,
+                progress_mode: None,
+                progress_value: None,
+                pinned: None,
+            })
+            .unwrap();
+        let rescanned = store
+            .upsert_project(UpsertProjectInput {
+                id: None,
+                name: "Tool".into(),
+                description: None,
+                group_name: None,
+                lifecycle_status: None,
+                github_repo: Some("gameknife/Tool".into()),
+                local_path: Some(r"P:\github\Tool".into()),
+                alias_paths: None,
+                progress_mode: None,
+                progress_value: None,
+                pinned: None,
+            })
+            .unwrap();
+        assert_eq!(scanned.id, rescanned.id);
+        assert_eq!(rescanned.github_repo.as_deref(), Some("gameknife/Tool"));
+    }
+
+    #[test]
     fn path_normalization_handles_file_uris_and_windows_paths() {
         let a = normalize_path_key(r"P:\github\KeepPace\");
         let b = normalize_path_key("file:///p%3A/github/KeepPace");
@@ -3536,6 +4006,7 @@ mod tests {
                     child_count: 0,
                     title: "修复 COS 脏锁自愈逻辑".to_string(),
                     summary: "在 Rust 层增加内存锁与重启自愈".to_string(),
+                    first_prompt: String::new(),
                     cwd: r"P:\github\KeepWise".to_string(),
                     git_branch: Some("main".to_string()),
                     model: Some("claude-opus".to_string()),

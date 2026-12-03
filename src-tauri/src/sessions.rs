@@ -49,6 +49,128 @@ fn clean_single_line(s: &str, max_chars: usize) -> String {
     truncate_chars(&collapsed, max_chars)
 }
 
+const TITLE_MAX_CHARS: usize = 120;
+const FIRST_PROMPT_MAX_CHARS: usize = 400;
+const SUMMARY_MAX_CHARS: usize = 280;
+
+/// 标题、首问、末答用的单行文本：先把 Markdown 链接换成可读部分、去掉网址协议，再压成一行截断。
+/// 不先处理的话，`[长网址](同一个长网址)` 这种链接一条就能把标题字数占满。
+fn compact_line(s: &str, max_chars: usize) -> String {
+    let text = compact_markdown_links(s)
+        .replace("https://", "")
+        .replace("http://", "");
+    // 压成一行后，列表符号、标题井号只会变成夹在句子中间的「 - 」「### 」
+    let text = text
+        .lines()
+        .map(strip_line_marker)
+        .collect::<Vec<_>>()
+        .join("\n");
+    clean_single_line(&text, max_chars)
+}
+
+fn strip_line_marker(line: &str) -> &str {
+    let mut l = line.trim_start();
+    let hashes = l.chars().take_while(|c| *c == '#').count();
+    if hashes > 0 && l[hashes..].starts_with(' ') {
+        l = l[hashes..].trim_start();
+    }
+    for marker in ["- ", "* ", "+ ", "> "] {
+        if let Some(rest) = l.strip_prefix(marker) {
+            return rest.trim_start();
+        }
+    }
+    l
+}
+
+fn compact_markdown_links(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find("](") else {
+            break;
+        };
+        let label = &after[..close];
+        let target = &after[close + 2..];
+        let Some(end) = target.find(')') else {
+            break;
+        };
+        if label.contains('[') || label.contains('\n') {
+            // 不是一条简单链接：原样保留这个 `[`，从它后面接着找
+            out.push_str(&rest[..open + 1]);
+            rest = after;
+            continue;
+        }
+        let mut before = &rest[..open];
+        if let Some(stripped) = before.strip_suffix('!') {
+            before = stripped; // 图片 ![alt](src)
+        }
+        out.push_str(before);
+        let label = label.trim();
+        let url = target[..end].trim();
+        let is_url = |t: &str| t.starts_with("http://") || t.starts_with("https://");
+        if label.is_empty() || is_url(label) {
+            out.push_str(if label.is_empty() { url } else { label });
+        } else {
+            out.push_str(label);
+        }
+        rest = &target[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 找「末答」：一轮对话里最后一段之后不再跟工具调用的回答。
+/// 正在进行的会话，最后一段往往是「我先看看……」之类的过程话，这时退回上一轮的结论。
+#[derive(Default)]
+struct AnswerTracker {
+    pending: Option<String>,
+    pending_followed_by_tool: bool,
+    last_final: Option<String>,
+    explicit_final: Option<String>,
+    last_any: Option<String>,
+}
+
+impl AnswerTracker {
+    fn text(&mut self, raw: &str) {
+        let line = compact_line(raw, SUMMARY_MAX_CHARS);
+        if line.is_empty() {
+            return;
+        }
+        self.last_any = Some(line.clone());
+        self.pending = Some(line);
+        self.pending_followed_by_tool = false;
+    }
+
+    /// 来源自己标明了这是最终回答（Codex 的 phase = final_answer）。
+    fn explicit_final(&mut self, raw: &str) {
+        let line = compact_line(raw, SUMMARY_MAX_CHARS);
+        if !line.is_empty() {
+            self.explicit_final = Some(line);
+        }
+    }
+
+    fn tool(&mut self) {
+        if self.pending.is_some() {
+            self.pending_followed_by_tool = true;
+        }
+    }
+
+    fn turn_end(&mut self) {
+        if let Some(t) = self.pending.take() {
+            if !self.pending_followed_by_tool {
+                self.last_final = Some(t);
+            }
+        }
+        self.pending_followed_by_tool = false;
+    }
+
+    fn finish(mut self) -> Option<String> {
+        self.turn_end();
+        self.explicit_final.or(self.last_final).or(self.last_any)
+    }
+}
+
 fn push_searchable(buf: &mut String, text: &str) {
     if buf.len() >= MAX_SEARCHABLE_CHARS {
         return;
@@ -170,8 +292,9 @@ fn parse_claude_session_file(
     let mut model: Option<String> = None;
     let mut custom_title: Option<String> = None;
     let mut first_user_text: Option<String> = None;
+    let mut first_prompt: Option<String> = None;
     let mut last_prompt_text: Option<String> = None;
-    let mut last_assistant_text: Option<String> = None;
+    let mut answers = AnswerTracker::default();
     let mut started_at: Option<String> = None;
     let mut ended_at: Option<String> = None;
     let mut turn_count = 0i32;
@@ -236,7 +359,7 @@ fn parse_claude_session_file(
             "last-prompt" => {
                 if let Some(p) = obj.get("lastPrompt").and_then(Value::as_str) {
                     if !p.trim().is_empty() {
-                        last_prompt_text = Some(clean_single_line(p, 160));
+                        last_prompt_text = Some(compact_line(p, SUMMARY_MAX_CHARS));
                     }
                 }
             }
@@ -252,8 +375,12 @@ fn parse_claude_session_file(
                 if !text.is_empty() && !is_claude_user_boilerplate(&obj, &text) {
                     has_any_message = true;
                     turn_count += 1;
-                    if first_user_text.is_none() && !text.starts_with('<') {
-                        first_user_text = Some(clean_single_line(&text, 120));
+                    if !sidechain {
+                        answers.turn_end();
+                        if first_user_text.is_none() && !text.starts_with('<') {
+                            first_user_text = Some(compact_line(&text, TITLE_MAX_CHARS));
+                            first_prompt = Some(compact_line(&text, FIRST_PROMPT_MAX_CHARS));
+                        }
                     }
                     push_searchable(&mut searchable, &text);
                 }
@@ -318,8 +445,13 @@ fn parse_claude_session_file(
                     }
                     if !text.is_empty() {
                         has_any_message = true;
-                        last_assistant_text = Some(clean_single_line(&text, 180));
+                        if !sidechain {
+                            answers.text(&text);
+                        }
                         push_searchable(&mut searchable, &text);
+                    }
+                    if !sidechain && claude_message_has_tool_use(msg) {
+                        answers.tool();
                     }
                 }
             }
@@ -354,9 +486,8 @@ fn parse_claude_session_file(
         .or(first_user_text)
         .or(last_prompt_text.clone())
         .unwrap_or_else(|| format!("Claude 会话 {}", &session_id[..8.min(session_id.len())]));
-    let summary = last_assistant_text
-        .or(last_prompt_text)
-        .unwrap_or_default();
+    let summary = answers.finish().or(last_prompt_text).unwrap_or_default();
+    let first_prompt = first_prompt.unwrap_or_default();
 
     let now = Utc::now().to_rfc3339();
     let started = started_at.unwrap_or_else(|| now.clone());
@@ -375,6 +506,7 @@ fn parse_claude_session_file(
         child_count: 0,
         title,
         summary,
+        first_prompt,
         cwd,
         git_branch,
         model,
@@ -430,6 +562,16 @@ fn extract_claude_message_text(msg_opt: Option<&Value>) -> String {
         return parts.join("\n");
     }
     String::new()
+}
+
+fn claude_message_has_tool_use(msg: &Value) -> bool {
+    msg.get("content")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_use"))
+        })
+        .unwrap_or(false)
 }
 
 fn extract_claude_assistant_content(msg: &Value) -> (String, Vec<String>) {
@@ -566,7 +708,8 @@ fn parse_codex_session_file(
     let mut repo_hint: Option<String> = None;
     let mut model: Option<String> = None;
     let mut first_user_text: Option<String> = None;
-    let mut last_assistant_text: Option<String> = None;
+    let mut first_prompt: Option<String> = None;
+    let mut answers = AnswerTracker::default();
     let mut turn_summary: Option<String> = None;
     let mut started_at: Option<String> = None;
     let mut ended_at: Option<String> = None;
@@ -681,18 +824,24 @@ fn parse_codex_session_file(
                         let text = extract_codex_text(p);
                         if !text.is_empty() && !is_codex_boilerplate(&text) {
                             turn_count += 1;
+                            answers.turn_end();
                             if first_user_text.is_none() {
-                                first_user_text = Some(clean_single_line(&text, 120));
+                                first_user_text = Some(compact_line(&text, TITLE_MAX_CHARS));
+                                first_prompt = Some(compact_line(&text, FIRST_PROMPT_MAX_CHARS));
                             }
                             push_searchable(&mut searchable, &text);
                         }
                     } else if role == "assistant" {
                         let text = extract_codex_text(p);
                         if !text.is_empty() {
-                            last_assistant_text = Some(clean_single_line(&text, 180));
+                            answers.text(&text);
+                            if p.get("phase").and_then(Value::as_str) == Some("final_answer") {
+                                answers.explicit_final(&text);
+                            }
                             push_searchable(&mut searchable, &text);
                         }
                     } else if item_type == "function_call" || item_type == "custom_tool_call" {
+                        answers.tool();
                         if let Some(args_str) = p
                             .get("arguments")
                             .or_else(|| p.get("input"))
@@ -723,8 +872,10 @@ fn parse_codex_session_file(
                         if let Some(msg) = p.get("message").and_then(Value::as_str) {
                             if !msg.trim().is_empty() {
                                 turn_count += 1;
+                                answers.turn_end();
                                 if first_user_text.is_none() {
-                                    first_user_text = Some(clean_single_line(msg, 120));
+                                    first_user_text = Some(compact_line(msg, TITLE_MAX_CHARS));
+                                    first_prompt = Some(compact_line(msg, FIRST_PROMPT_MAX_CHARS));
                                 }
                                 push_searchable(&mut searchable, msg);
                             }
@@ -732,7 +883,10 @@ fn parse_codex_session_file(
                     } else if ev == "agent_message" {
                         if let Some(msg) = p.get("message").and_then(Value::as_str) {
                             if !msg.trim().is_empty() {
-                                last_assistant_text = Some(clean_single_line(msg, 180));
+                                answers.text(msg);
+                                if p.get("phase").and_then(Value::as_str) == Some("final_answer") {
+                                    answers.explicit_final(msg);
+                                }
                                 push_searchable(&mut searchable, msg);
                             }
                         }
@@ -767,7 +921,8 @@ fn parse_codex_session_file(
     let title = first_user_text
         .or_else(|| turn_summary.clone())
         .unwrap_or_else(|| format!("Codex 会话 {}", &session_id[..8.min(session_id.len())]));
-    let summary = last_assistant_text.or(turn_summary).unwrap_or_default();
+    let summary = answers.finish().or(turn_summary).unwrap_or_default();
+    let first_prompt = first_prompt.unwrap_or_default();
     let now = Utc::now().to_rfc3339();
     let started = started_at.unwrap_or_else(|| now.clone());
     let ended = ended_at.unwrap_or_else(|| started.clone());
@@ -785,6 +940,7 @@ fn parse_codex_session_file(
         child_count: 0,
         title,
         summary,
+        first_prompt,
         cwd,
         git_branch,
         model,
@@ -993,16 +1149,22 @@ pub fn index_antigravity_dir(
         push_searchable(&mut scan.searchable, &preview);
 
         let ended = normalize_antigravity_time(&last_mod);
-        let started = scan.started_at.unwrap_or_else(|| ended.clone());
+        let started = scan.started_at.clone().unwrap_or_else(|| ended.clone());
         let clean_title = if title.trim().is_empty() {
             if !preview.trim().is_empty() {
-                clean_single_line(&preview, 90)
+                compact_line(&preview, TITLE_MAX_CHARS)
             } else {
                 format!("Antigravity 对话 {}", &conv_id[..8.min(conv_id.len())])
             }
         } else {
-            clean_single_line(&title, 120)
+            compact_line(&title, TITLE_MAX_CHARS)
         };
+        let first_prompt = scan.first_prompt.take().unwrap_or_default();
+        // 末答优先；对话记录里没有回答时才退回 Antigravity 自带的预览（它常常和标题一样）
+        let summary = scan
+            .final_answer
+            .take()
+            .unwrap_or_else(|| compact_line(&preview, SUMMARY_MAX_CHARS));
 
         let parent_session_id = if nesting_depth > 0 && !parent_id.trim().is_empty() {
             Some(parent_id.trim().to_string())
@@ -1022,7 +1184,8 @@ pub fn index_antigravity_dir(
             parent_session_id,
             child_count: 0,
             title: clean_title,
-            summary: clean_single_line(&preview, 180),
+            summary,
+            first_prompt,
             cwd,
             git_branch: None,
             model: scan.model.or_else(|| Some("Antigravity".to_string())),
@@ -1064,6 +1227,8 @@ struct AntigravityTranscriptScan {
     token_output: i64,
     modified_files: Vec<String>,
     searchable: String,
+    first_prompt: Option<String>,
+    final_answer: Option<String>,
 }
 
 fn parse_workspace_uris(raw: &str) -> Vec<String> {
@@ -1188,6 +1353,8 @@ fn scan_antigravity_transcript(path: &Path) -> Result<AntigravityTranscriptScan>
     let mut output_sum = 0i64;
     let mut modified_files = BTreeSet::new();
     let mut searchable = String::new();
+    let mut first_prompt: Option<String> = None;
+    let mut answers = AnswerTracker::default();
 
     for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
@@ -1228,15 +1395,30 @@ fn scan_antigravity_transcript(path: &Path) -> Result<AntigravityTranscriptScan>
         let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
         if typ == "USER_INPUT" {
             user_turns += 1;
+            answers.turn_end();
             if let Some(content) = obj.get("content").and_then(Value::as_str) {
                 let cleaned = clean_antigravity_user_input(content);
                 if !cleaned.is_empty() {
+                    if first_prompt.is_none() {
+                        first_prompt = Some(compact_line(&cleaned, FIRST_PROMPT_MAX_CHARS));
+                    }
                     push_searchable(&mut searchable, &cleaned);
                 }
             }
         } else if typ == "PLANNER_RESPONSE" {
             if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                if !content.trim().is_empty() {
+                    answers.text(content);
+                }
                 push_searchable(&mut searchable, content);
+            }
+            let has_tools = obj
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            if has_tools {
+                answers.tool();
             }
         }
 
@@ -1276,6 +1458,8 @@ fn scan_antigravity_transcript(path: &Path) -> Result<AntigravityTranscriptScan>
         token_output: output_sum,
         modified_files: modified_files.into_iter().collect(),
         searchable,
+        first_prompt,
+        final_answer: answers.finish(),
     })
 }
 
@@ -2056,6 +2240,41 @@ fn walk_ext(dir: &Path, ext: &str, depth: usize, max_depth: usize, out: &mut Vec
 mod tests {
     use super::*;
     use crate::models::UpsertProjectInput;
+
+    #[test]
+    fn compacts_markdown_links_before_truncating_titles() {
+        let raw = "[https://github.com/gameknife/KeepWise/actions](https://github.com/gameknife/KeepWise/actions) keepwise的release发布失败，是什么原因";
+        assert_eq!(
+            compact_line(raw, TITLE_MAX_CHARS),
+            "github.com/gameknife/KeepWise/actions keepwise的release发布失败，是什么原因"
+        );
+        assert_eq!(compact_line("看 [文档](https://a.b/c) 和 ![图](x.png)", 50), "看 文档 和 图");
+        assert_eq!(compact_line("数组 [0] 越界", 50), "数组 [0] 越界");
+        assert_eq!(
+            compact_line("### 改了什么
+- **头部**：面包屑
+  - 子项
+1. 第一步", 80),
+            "改了什么 **头部**：面包屑 子项 1. 第一步"
+        );
+    }
+
+    #[test]
+    fn answer_tracker_prefers_turn_conclusions_over_progress_notes() {
+        let mut t = AnswerTracker::default();
+        t.text("我先看看代码");
+        t.tool();
+        t.text("已修好，测试通过");
+        t.turn_end();
+        t.text("好的，我再检查一下");
+        t.tool();
+        assert_eq!(t.finish().as_deref(), Some("已修好，测试通过"));
+
+        let mut t = AnswerTracker::default();
+        t.text("只有过程话");
+        t.tool();
+        assert_eq!(t.finish().as_deref(), Some("只有过程话"));
+    }
 
     #[test]
     fn parses_claude_codex_and_antigravity_fixtures() {

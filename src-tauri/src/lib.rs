@@ -63,6 +63,14 @@ fn delete_project(store: State<'_, Arc<Store>>, project_id: String) -> Result<()
 }
 
 #[tauri::command]
+fn merge_projects(
+    store: State<'_, Arc<Store>>,
+    project_ids: Vec<String>,
+) -> Result<ProjectRecord, String> {
+    store.merge_projects(&project_ids).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn scan_workspace_and_sessions(
     store: State<'_, Arc<Store>>,
     force_sessions: Option<bool>,
@@ -727,6 +735,7 @@ pub fn run() {
             get_project_workspace,
             upsert_project,
             delete_project,
+            merge_projects,
             scan_workspace_and_sessions,
             scan_single_root,
             refresh_project_git,

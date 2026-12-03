@@ -255,7 +255,7 @@ export function CollabView({
                       )}
                     </div>
                   </div>
-                  <span className="ks-mono" style={{ fontSize: 11.5, color: "var(--ks-muted)", flexShrink: 0 }}>
+                  <span className="ks-mono" style={{ fontSize: 12, color: "var(--ks-muted)", flexShrink: 0 }}>
                     {formatRelativeTime(pr.updatedAt)}
                   </span>
                 </div>
@@ -301,7 +301,7 @@ export function CollabView({
                       <span>{issue.commentsCount} 评论</span>
                     </div>
                   </div>
-                  <span className="ks-mono" style={{ fontSize: 11.5, color: "var(--ks-muted)", flexShrink: 0 }}>
+                  <span className="ks-mono" style={{ fontSize: 12, color: "var(--ks-muted)", flexShrink: 0 }}>
                     {formatRelativeTime(issue.updatedAt)}
                   </span>
                 </div>
