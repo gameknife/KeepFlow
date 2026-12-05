@@ -620,17 +620,80 @@ fn extract_claude_assistant_content(msg: &Value) -> (String, Vec<String>) {
 }
 
 // ============================================================================
-// 2. Codex Adapter (~/.codex/sessions/**/*.jsonl + archived_sessions)
+// 2. Codex Adapter (~/.codex/sessions/**/*.{jsonl,jsonl.zst} + archived_sessions)
 // ============================================================================
+
+fn is_codex_session_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".jsonl") || lower.ends_with(".jsonl.zst")
+}
+
+fn is_zstd_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("zst"))
+        .unwrap_or(false)
+}
+
+fn collect_codex_session_files(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    walk_codex_files(dir, 0, max_depth, out);
+}
+
+fn walk_codex_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if is_codex_session_file(&p) {
+                out.push(p);
+            }
+        } else if p.is_dir() && depth < max_depth {
+            walk_codex_files(&p, depth + 1, max_depth, out);
+        }
+    }
+}
+
+fn open_codex_reader(path: &Path) -> Result<Box<dyn BufRead>> {
+    let file = File::open(path)?;
+    if is_zstd_path(path) {
+        let decoder = zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, file))?;
+        Ok(Box::new(BufReader::with_capacity(64 * 1024, decoder)))
+    } else {
+        Ok(Box::new(BufReader::with_capacity(64 * 1024, file)))
+    }
+}
+
+fn codex_fallback_session_id(path: &Path) -> String {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return String::new();
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".jsonl.zst") {
+        name[..name.len() - ".jsonl.zst".len()].to_string()
+    } else if lower.ends_with(".jsonl") {
+        name[..name.len() - ".jsonl".len()].to_string()
+    } else {
+        path.file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+}
 
 pub fn index_codex_dir(store: &Store, matcher: &PathMatcher, codex_dir: &Path) -> Result<usize> {
     let mut files = Vec::new();
-    for sub in ["sessions", "archived_sessions"] {
+    for sub in ["archived_sessions", "sessions"] {
         let dir = codex_dir.join(sub);
         if dir.is_dir() {
-            collect_files_with_ext(&dir, "jsonl", 6, &mut files);
+            collect_codex_session_files(&dir, 6, &mut files);
         }
     }
+    // Process compressed archives first so an active uncompressed .jsonl wins on identical session_id.
+    files.sort_by_key(|p| (!is_zstd_path(p), p.clone()));
     let mut indexed = 0usize;
 
     for path in files {
@@ -695,13 +758,9 @@ fn parse_codex_session_file(
     path: &Path,
     matcher: &PathMatcher,
 ) -> Result<Option<(AiSessionSummary, String)>> {
-    let file = File::open(path)?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let reader = open_codex_reader(path)?;
 
-    let fallback_id = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let fallback_id = codex_fallback_session_id(path);
     let mut session_id = fallback_id.clone();
     let mut cwd = String::new();
     let mut git_branch: Option<String> = None;
@@ -970,6 +1029,7 @@ fn is_codex_boilerplate(text: &str) -> bool {
         || t.starts_with("<environment_context>")
         || t.starts_with("<INSTRUCTIONS>")
         || t.starts_with("<app-context>")
+        || t.starts_with("<recommended_plugins>")
 }
 
 fn extract_codex_text(payload: &Value) -> String {
@@ -1944,13 +2004,27 @@ fn extract_tool_result_text(val: Option<&Value>) -> String {
     truncate_chars(&v.to_string(), 1600)
 }
 
-pub fn load_session_messages(session: &AiSessionSummary) -> Result<Vec<AiSessionMessage>> {
-    let path = Path::new(&session.raw_file_path);
-    if !path.is_file() {
-        return Ok(Vec::new());
+fn resolve_replay_path(session: &AiSessionSummary) -> Option<PathBuf> {
+    let path = PathBuf::from(&session.raw_file_path);
+    if path.is_file() {
+        return Some(path);
     }
+    if session.source == "codex" && !session.raw_file_path.trim().is_empty() && !is_zstd_path(&path)
+    {
+        let zst_path = PathBuf::from(format!("{}.zst", session.raw_file_path));
+        if zst_path.is_file() {
+            return Some(zst_path);
+        }
+    }
+    None
+}
+
+pub fn load_session_messages(session: &AiSessionSummary) -> Result<Vec<AiSessionMessage>> {
+    let Some(path) = resolve_replay_path(session) else {
+        return Ok(Vec::new());
+    };
     let mut builder = ReplayBuilder::new(None);
-    run_replay_stream(&session.source, path, &mut builder)?;
+    run_replay_stream(&session.source, &path, &mut builder)?;
     Ok(builder.finish_messages())
 }
 
@@ -1958,12 +2032,11 @@ pub fn load_session_tool_group(
     session: &AiSessionSummary,
     group_index: usize,
 ) -> Result<Vec<AiToolCallDetail>> {
-    let path = Path::new(&session.raw_file_path);
-    if !path.is_file() {
+    let Some(path) = resolve_replay_path(session) else {
         return Ok(Vec::new());
-    }
+    };
     let mut builder = ReplayBuilder::new(Some(group_index));
-    run_replay_stream(&session.source, path, &mut builder)?;
+    run_replay_stream(&session.source, &path, &mut builder)?;
     Ok(builder.finish_tool_group())
 }
 
@@ -2068,8 +2141,7 @@ fn stream_claude_replay(path: &Path, builder: &mut ReplayBuilder) -> Result<()> 
 }
 
 fn stream_codex_replay(path: &Path, builder: &mut ReplayBuilder) -> Result<()> {
-    let file = File::open(path)?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let reader = open_codex_reader(path)?;
     let mut saw_response_dialogue = false;
 
     for line in reader.lines().map_while(Result::ok) {
@@ -2567,5 +2639,102 @@ mod tests {
         assert_eq!(s.token_input, 15_000); // 1500 uncached + 13500 cache_read
         assert_eq!(s.token_cache_read, 13_500);
         assert_eq!(s.token_output, 240);
+    }
+
+    #[test]
+    fn indexes_and_replays_zstd_compressed_codex_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_dir(tmp.path().join("app")).unwrap();
+        let proj = store
+            .upsert_project(UpsertProjectInput {
+                id: None,
+                name: "KeepFlow".to_string(),
+                description: None,
+                group_name: None,
+                lifecycle_status: Some("active".to_string()),
+                github_repo: Some("gameknife/KeepFlow".to_string()),
+                local_path: Some(r"P:\github\KeepFlow".to_string()),
+                alias_paths: None,
+                progress_mode: None,
+                progress_value: None,
+                pinned: Some(false),
+            })
+            .unwrap();
+        let matcher = store.build_path_matcher().unwrap();
+
+        let codex_root = tmp.path().join("codex");
+        let sessions_day = codex_root.join("sessions").join("2026").join("11").join("26");
+        let archived_dir = codex_root.join("archived_sessions");
+        fs::create_dir_all(&sessions_day).unwrap();
+        fs::create_dir_all(&archived_dir).unwrap();
+
+        let payload_1 = concat!(
+            r#"{"type":"session_meta","timestamp":"2026-11-26T02:00:00Z","payload":{"session_id":"sess-zst-1","cwd":"P:\\github\\KeepFlow","git":{"branch":"main"}}}"#,
+            "\n",
+            r#"{"type":"turn_context","timestamp":"2026-11-26T02:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-11-26T02:00:02Z","payload":{"role":"user","content":[{"type":"input_text","text":"支持压缩后的 Codex 日志"}]}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-11-26T02:00:05Z","payload":{"type":"custom_tool_call","call_id":"c1","name":"exec","input":"cargo test"}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-11-26T02:00:06Z","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"ok"}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-11-26T02:01:00Z","payload":{"role":"assistant","content":[{"type":"output_text","text":"已支持 .jsonl.zst 解压读取。"}]}}"#,
+            "\n",
+            r#"{"type":"token_usage_record","timestamp":"2026-11-26T02:02:00Z","payload":{"thread_token_usage":{"input_tokens":12000,"cached_input_tokens":9000,"cache_write_input_tokens":0,"output_tokens":320}}}"#,
+            "\n"
+        );
+        let zst_path_1 = sessions_day.join("rollout-2026-11-26-sess-zst-1.jsonl.zst");
+        fs::write(&zst_path_1, zstd::stream::encode_all(payload_1.as_bytes(), 3).unwrap()).unwrap();
+
+        // Archived session without explicit session_id -> fallback id strips .jsonl.zst cleanly
+        let payload_2 = concat!(
+            r#"{"type":"event_msg","timestamp":"2026-09-17T14:10:10Z","payload":{"type":"user_message","message":"归档会话测试"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-09-17T14:10:20Z","payload":{"type":"agent_message","message":"已处理归档会话"}}"#,
+            "\n"
+        );
+        let zst_path_2 = archived_dir.join("rollout-archived-01.jsonl.zst");
+        fs::write(&zst_path_2, zstd::stream::encode_all(payload_2.as_bytes(), 3).unwrap()).unwrap();
+
+        assert_eq!(index_codex_dir(&store, &matcher, &codex_root).unwrap(), 2);
+        // Incremental re-scan skips unchanged .jsonl.zst files
+        assert_eq!(index_codex_dir(&store, &matcher, &codex_root).unwrap(), 0);
+
+        let list = store
+            .search_sessions(None, Some("codex"), None, 20)
+            .unwrap();
+        assert_eq!(list.len(), 2);
+
+        let s1 = list.iter().find(|s| s.external_id == "sess-zst-1").unwrap();
+        assert_eq!(s1.project_id.as_deref(), Some(proj.id.as_str()));
+        assert_eq!(s1.token_input, 12_000);
+        assert_eq!(s1.token_cache_read, 9_000);
+        assert_eq!(s1.token_output, 320);
+
+        let msgs = load_session_messages(s1).unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].text, "支持压缩后的 Codex 日志");
+        assert_eq!(msgs[2].text, "已支持 .jsonl.zst 解压读取。");
+
+        let tools = load_session_tool_group(s1, 0).unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "exec");
+        assert_eq!(tools[0].output.as_deref(), Some("ok"));
+
+        // Verify fallback from stale .jsonl path to .jsonl.zst when Codex compresses a file
+        let mut stale = s1.clone();
+        stale.raw_file_path = zst_path_1
+            .to_string_lossy()
+            .trim_end_matches(".zst")
+            .to_string();
+        assert_eq!(load_session_messages(&stale).unwrap().len(), 3);
+
+        let s2 = list
+            .iter()
+            .find(|s| s.external_id == "rollout-archived-01")
+            .unwrap();
+        assert_eq!(s2.title, "归档会话测试");
+        assert_eq!(load_session_messages(s2).unwrap().len(), 2);
     }
 }

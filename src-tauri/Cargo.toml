@@ -1,6 +1,6 @@
 [package]
 name = "keepflow"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 
 [lib]
@@ -26,6 +26,7 @@ tauri = "2"
 tempfile = "3"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+zstd = { version = "0.13", default-features = false }
 
 [profile.release]
 strip = true
