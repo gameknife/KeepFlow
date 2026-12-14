@@ -151,11 +151,48 @@ export interface AiToolCallDetail {
   output: string | null;
 }
 
+export interface SessionLimitStatus {
+  isLimited: boolean;
+  hadLimitHistory: boolean;
+  clientKind: "desktop" | "cli" | "unknown" | string;
+  reason: string | null;
+  rawMessage: string | null;
+  limitAt: string | null;
+  resetsAt: string | null;
+  detectedCliAvailable: boolean;
+  recommendedMode: "auto" | "desktop" | "cli" | string;
+  checkedAt: string;
+}
+
+export interface ScheduledResumeJob {
+  id: string;
+  sessionId: string;
+  source: AiSource | string;
+  externalId: string;
+  cwd: string;
+  targetMode: "auto" | "desktop" | "cli" | string;
+  scheduledAt: string;
+  prompt: string;
+  status: "pending" | "running" | "succeeded" | "failed" | "cancelled" | string;
+  lastResult: string | null;
+  createdAt: string;
+  executedAt: string | null;
+}
+
+export interface ScheduleResumeInput {
+  sessionId: string;
+  targetMode: "auto" | "desktop" | "cli";
+  scheduledAt: string;
+  prompt: string;
+}
+
 export interface AiSessionDetail {
   session: AiSessionSummary;
   messages: AiSessionMessage[];
   childSessions: AiSessionSummary[];
   linkedCommitDetails: GitCommitRecord[];
+  limitStatus: SessionLimitStatus | null;
+  scheduledResume: ScheduledResumeJob | null;
 }
 
 export interface GhLabel {

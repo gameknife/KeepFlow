@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cloud,
   Copy,
   FileCode2,
@@ -11,6 +14,8 @@ import {
   Loader2,
   Play,
   Plus,
+  RefreshCw,
+  Send,
   Wrench,
   X,
 } from "lucide-react";
@@ -30,7 +35,12 @@ import {
   type TokenBreakdown,
 } from "../api";
 import { describeToolGroup, toolLabel } from "../toolLabels";
-import type { AiSessionDetail, AiToolCallDetail } from "../types";
+import type {
+  AiSessionDetail,
+  AiToolCallDetail,
+  ScheduledResumeJob,
+  SessionLimitStatus,
+} from "../types";
 import { MarkdownContent } from "./MarkdownContent";
 
 const AI_NAME: Record<string, string> = {
@@ -38,6 +48,67 @@ const AI_NAME: Record<string, string> = {
   codex: "Codex",
   antigravity: "Antigravity",
 };
+
+const DEFAULT_CONTINUE_PROMPT = "额度已恢复，请继续之前中断的任务。";
+
+function toLocalDateTimeInputValue(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(
+    d.getHours(),
+  )}:${pad2(d.getMinutes())}`;
+}
+
+function defaultResumeInputValue(resetsAt: string | null | undefined): string {
+  const resetMs = resetsAt ? parseTimestamp(resetsAt) : 0;
+  const now = Date.now();
+  if (resetMs > now + 30_000) {
+    // 恢复时间后多留 2 分钟余量，避免边界误差
+    return toLocalDateTimeInputValue(resetMs + 2 * 60_000);
+  }
+  return toLocalDateTimeInputValue(now + 30 * 60_000);
+}
+
+function formatCountdown(targetIso: string, nowMs: number): string {
+  const target = parseTimestamp(targetIso);
+  if (!target) return "";
+  const diffSec = Math.max(0, Math.floor((target - nowMs) / 1000));
+  if (diffSec === 0) return "即将触发";
+  const h = Math.floor(diffSec / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  const s = diffSec % 60;
+  if (h > 0) return `剩余 ${h} 小时 ${m} 分`;
+  if (m > 0) return `剩余 ${m} 分 ${s} 秒`;
+  return `剩余 ${s} 秒`;
+}
+
+function clientKindLabel(kind: string): string {
+  if (kind === "desktop") return "桌面版";
+  if (kind === "cli") return "CLI";
+  return "自动识别";
+}
+
+function modeLabel(mode: string): string {
+  if (mode === "desktop") return "桌面版";
+  if (mode === "cli") return "CLI";
+  return "自动";
+}
+
+function jobStatusLabel(status: string): string {
+  switch (status) {
+    case "pending":
+      return "待触发";
+    case "running":
+      return "执行中";
+    case "succeeded":
+      return "已通知继续";
+    case "failed":
+      return "执行失败";
+    case "cancelled":
+      return "已取消";
+    default:
+      return status;
+  }
+}
 
 function isLongMessage(text: string): boolean {
   return text.length > 900 || text.split("\n").length > 14;
@@ -145,6 +216,17 @@ export function SessionDetailPanel({
   const [expandedMessages, setExpandedMessages] = useState<Record<number, boolean>>({});
   const [commitsOpen, setCommitsOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
+  const [limitStatus, setLimitStatus] = useState<SessionLimitStatus | null>(null);
+  const [scheduledJob, setScheduledJob] = useState<ScheduledResumeJob | null>(null);
+  const [limitPanelOpen, setLimitPanelOpen] = useState(false);
+  const [editingSchedule, setEditingSchedule] = useState(false);
+  const [checkingLimit, setCheckingLimit] = useState(false);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [triggeringNow, setTriggeringNow] = useState(false);
+  const [targetMode, setTargetMode] = useState<"auto" | "desktop" | "cli">("auto");
+  const [scheduledAtInput, setScheduledAtInput] = useState("");
+  const [continuePrompt, setContinuePrompt] = useState(DEFAULT_CONTINUE_PROMPT);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const activeSessionRef = useRef<string | null>(sessionId);
   activeSessionRef.current = sessionId;
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -157,6 +239,11 @@ export function SessionDetailPanel({
     setCommitsOpen(false);
     setFilesOpen(false);
     setActiveArtifact(null);
+    setLimitStatus(null);
+    setScheduledJob(null);
+    setLimitPanelOpen(false);
+    setEditingSchedule(false);
+    setContinuePrompt(DEFAULT_CONTINUE_PROMPT);
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
     if (!sessionId) {
       setDetail(null);
@@ -167,7 +254,19 @@ export function SessionDetailPanel({
     flowApi
       .getSessionDetail(sessionId)
       .then((d) => {
-        if (alive) setDetail(d);
+        if (!alive) return;
+        setDetail(d);
+        setLimitStatus(d.limitStatus ?? null);
+        setScheduledJob(d.scheduledResume ?? null);
+        const recMode = d.limitStatus?.recommendedMode;
+        setTargetMode(recMode === "desktop" || recMode === "cli" ? recMode : "auto");
+        setScheduledAtInput(defaultResumeInputValue(d.limitStatus?.resetsAt));
+        if (d.scheduledResume?.prompt) {
+          setContinuePrompt(d.scheduledResume.prompt);
+        }
+        if (d.limitStatus?.isLimited || d.scheduledResume) {
+          setLimitPanelOpen(true);
+        }
       })
       .catch((e) => {
         if (alive) onToast(`读取会话失败: ${String(e)}`, true);
@@ -179,6 +278,42 @@ export function SessionDetailPanel({
       alive = false;
     };
   }, [sessionId]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    flowApi
+      .onSessionResumeUpdated((job) => {
+        if (job.sessionId !== activeSessionRef.current) return;
+        setScheduledJob(job.status === "cancelled" ? null : job);
+        setLimitPanelOpen(true);
+        if (job.status === "succeeded") {
+          setEditingSchedule(false);
+          onToast(job.lastResult || "已定时通知会话继续执行");
+          flowApi
+            .checkSessionLimit(job.sessionId)
+            .then((st) => {
+              if (activeSessionRef.current === job.sessionId) setLimitStatus(st);
+            })
+            .catch(() => {});
+        } else if (job.status === "failed") {
+          onToast(`定时续接失败: ${job.lastResult || "未知错误"}`, true);
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (scheduledJob?.status !== "pending") return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [scheduledJob?.status, scheduledJob?.id]);
 
   // 切换会话后、新详情到达前，不要显示上一场会话的内容
   const s = detail && detail.session.id === sessionId ? detail.session : null;
@@ -245,6 +380,97 @@ export function SessionDetailPanel({
   };
 
   const canResumeHere = Boolean(s && s.isLocal && s.resumeCommand && s.cwd);
+  const supportsLimitCheck = Boolean(
+    s && s.isLocal && (s.source === "codex" || s.source === "claude" || s.source === "antigravity"),
+  );
+
+  const handleRecheckLimit = async () => {
+    if (!s) return;
+    setCheckingLimit(true);
+    setLimitPanelOpen(true);
+    try {
+      const st = await flowApi.checkSessionLimit(s.id);
+      if (activeSessionRef.current !== s.id) return;
+      setLimitStatus(st);
+      if (st.resetsAt) {
+        setScheduledAtInput(defaultResumeInputValue(st.resetsAt));
+      }
+      if (st.recommendedMode === "desktop" || st.recommendedMode === "cli") {
+        setTargetMode(st.recommendedMode);
+      }
+      onToast(
+        st.isLimited
+          ? `检测到额度限制${st.resetsAt ? `，预计 ${formatShortDateTime(st.resetsAt)} 恢复` : ""}`
+          : "检查完成：当前未处于额度限制状态",
+      );
+    } catch (e) {
+      onToast(`检查 Limit 状态失败: ${String(e)}`, true);
+    } finally {
+      if (activeSessionRef.current === s.id) setCheckingLimit(false);
+    }
+  };
+
+  const handleScheduleResume = async () => {
+    if (!s) return;
+    const parsed = new Date(scheduledAtInput);
+    if (Number.isNaN(parsed.getTime())) {
+      onToast("请先选择有效的定时时间", true);
+      return;
+    }
+    setSavingSchedule(true);
+    try {
+      const job = await flowApi.scheduleSessionResume({
+        sessionId: s.id,
+        targetMode,
+        scheduledAt: parsed.toISOString(),
+        prompt: continuePrompt.trim() || DEFAULT_CONTINUE_PROMPT,
+      });
+      if (activeSessionRef.current !== s.id) return;
+      setScheduledJob(job);
+      setEditingSchedule(false);
+      onToast(`已设定定时续接：${formatShortDateTime(job.scheduledAt)}`);
+    } catch (e) {
+      onToast(`设定定时续接失败: ${String(e)}`, true);
+    } finally {
+      if (activeSessionRef.current === s.id) setSavingSchedule(false);
+    }
+  };
+
+  const handleCancelSchedule = async () => {
+    if (!scheduledJob) return;
+    try {
+      await flowApi.cancelSessionResume(scheduledJob.id);
+      setScheduledJob(null);
+      setEditingSchedule(false);
+      onToast("已取消定时续接");
+    } catch (e) {
+      onToast(`取消定时失败: ${String(e)}`, true);
+    }
+  };
+
+  const handleTriggerNow = async () => {
+    if (!s) return;
+    setTriggeringNow(true);
+    try {
+      const job = await flowApi.triggerSessionResumeNow(
+        s.id,
+        targetMode,
+        continuePrompt.trim() || DEFAULT_CONTINUE_PROMPT,
+      );
+      if (activeSessionRef.current !== s.id) return;
+      setScheduledJob(job);
+      setEditingSchedule(false);
+      if (job.status === "succeeded") {
+        onToast(job.lastResult || "已通知会话继续执行");
+      } else if (job.status === "failed") {
+        onToast(`续接失败: ${job.lastResult || "未知错误"}`, true);
+      }
+    } catch (e) {
+      onToast(`立即续接失败: ${String(e)}`, true);
+    } finally {
+      if (activeSessionRef.current === s.id) setTriggeringNow(false);
+    }
+  };
 
   // 首问只在标题不是它时才单独列出（自定义标题、Antigravity 生成的标题）
   const recap = (() => {
@@ -345,7 +571,7 @@ export function SessionDetailPanel({
           </dl>
         )}
 
-        {s && (s.resumeCommand || s.projectId) && (
+        {s && (s.resumeCommand || s.projectId || supportsLimitCheck) && (
           <div className="kf-sd-actions">
             {canResumeHere && (
               <button
@@ -368,6 +594,35 @@ export function SessionDetailPanel({
                 onClick={() => void handleCopyResume()}
               >
                 <Copy size={12} /> 复制续接命令
+              </button>
+            )}
+            {supportsLimitCheck && (
+              <button
+                type="button"
+                className={`kf-btn is-sm ${
+                  limitStatus?.isLimited || scheduledJob?.status === "pending"
+                    ? "is-warn-outline"
+                    : ""
+                }`}
+                onClick={() => {
+                  if (!limitPanelOpen) {
+                    setLimitPanelOpen(true);
+                    if (!limitStatus) void handleRecheckLimit();
+                  } else {
+                    setLimitPanelOpen(false);
+                  }
+                }}
+              >
+                {limitStatus?.isLimited ? (
+                  <AlertTriangle size={12} />
+                ) : (
+                  <Clock size={12} />
+                )}
+                {scheduledJob?.status === "pending"
+                  ? `定时续接 · ${formatShortDateTime(scheduledJob.scheduledAt).slice(6)}`
+                  : limitStatus?.isLimited
+                  ? "已触限 · 定时续接"
+                  : "Limit / 定时续接"}
               </button>
             )}
             {s.projectId && (
@@ -398,6 +653,257 @@ export function SessionDetailPanel({
       </header>
 
       <div className="kf-sd-body" ref={bodyRef}>
+        {s && supportsLimitCheck && limitPanelOpen && (
+          <section
+            className={`kf-limit-card ${
+              limitStatus?.isLimited
+                ? "is-limited"
+                : scheduledJob?.status === "pending" || scheduledJob?.status === "running"
+                ? "is-scheduled"
+                : ""
+            }`}
+            aria-label="额度限制检查与定时继续"
+          >
+            <div className="kf-limit-head">
+              <div className="kf-limit-status">
+                {limitStatus?.isLimited ? (
+                  <AlertTriangle size={14} className="kf-limit-icon is-warn" />
+                ) : (
+                  <CheckCircle2 size={14} className="kf-limit-icon is-ok" />
+                )}
+                <span className="kf-limit-title">
+                  {limitStatus?.isLimited
+                    ? limitStatus.reason || "检测到额度限制"
+                    : limitStatus?.hadLimitHistory
+                    ? "曾触发额度限制（已恢复）"
+                    : "当前未触发额度限制"}
+                </span>
+                {limitStatus && (
+                  <span className="kf-pill">
+                    {sm.short} · {clientKindLabel(limitStatus.clientKind)}
+                  </span>
+                )}
+                {limitStatus?.isLimited && limitStatus.resetsAt && (
+                  <span className="kf-pill is-warn ks-mono">
+                    预计 {formatShortDateTime(limitStatus.resetsAt)} 恢复
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="kf-btn is-ghost is-sm"
+                disabled={checkingLimit}
+                onClick={() => void handleRecheckLimit()}
+              >
+                <RefreshCw size={12} className={checkingLimit ? "ks-spin" : ""} />
+                {checkingLimit ? "检查中…" : "重新检查"}
+              </button>
+            </div>
+
+            {limitStatus?.isLimited && limitStatus.rawMessage && !privacyMasked && (
+              <div className="kf-limit-raw">{limitStatus.rawMessage}</div>
+            )}
+
+            {limitStatus && !limitStatus.detectedCliAvailable && (
+              <div className="kf-limit-hint">
+                未检测到本机 {sm.label} CLI 可执行文件，定时触发时可能无法自动通知继续。
+              </div>
+            )}
+
+            {scheduledJob && !editingSchedule && (
+              <div className={`kf-limit-job is-${scheduledJob.status}`}>
+                <div className="kf-limit-job-row">
+                  <span
+                    className={`kf-pill ${
+                      scheduledJob.status === "pending" || scheduledJob.status === "running"
+                        ? "is-accent"
+                        : scheduledJob.status === "failed"
+                        ? "is-warn"
+                        : ""
+                    }`}
+                  >
+                    {jobStatusLabel(scheduledJob.status)}
+                  </span>
+                  <span className="ks-mono kf-limit-job-time">
+                    {formatShortDateTime(scheduledJob.scheduledAt)}
+                    {scheduledJob.status === "pending"
+                      ? ` · ${formatCountdown(scheduledJob.scheduledAt, nowTick)}`
+                      : ""}
+                  </span>
+                  <span className="kf-sd-dim">模式：{modeLabel(scheduledJob.targetMode)}</span>
+                </div>
+                {!privacyMasked && (
+                  <div className="kf-limit-job-prompt">继续指令：{scheduledJob.prompt}</div>
+                )}
+                {scheduledJob.lastResult && (
+                  <div className="kf-limit-job-result">{scheduledJob.lastResult}</div>
+                )}
+                <div className="kf-limit-job-actions">
+                  {scheduledJob.status === "pending" && (
+                    <>
+                      <button
+                        type="button"
+                        className="kf-btn is-sm"
+                        onClick={() => setEditingSchedule(true)}
+                      >
+                        修改时间
+                      </button>
+                      <button
+                        type="button"
+                        className="kf-btn is-sm"
+                        disabled={triggeringNow}
+                        onClick={() => void handleTriggerNow()}
+                      >
+                        <Send size={12} /> {triggeringNow ? "发送中…" : "立即继续"}
+                      </button>
+                      <button
+                        type="button"
+                        className="kf-btn is-danger is-sm"
+                        onClick={() => void handleCancelSchedule()}
+                      >
+                        取消定时
+                      </button>
+                    </>
+                  )}
+                  {(scheduledJob.status === "succeeded" || scheduledJob.status === "failed") && (
+                    <button
+                      type="button"
+                      className="kf-btn is-sm"
+                      onClick={() => {
+                        setScheduledAtInput(defaultResumeInputValue(limitStatus?.resetsAt));
+                        setEditingSchedule(true);
+                      }}
+                    >
+                      重新定时
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {(!scheduledJob || editingSchedule) && (
+              <div className="kf-limit-form">
+                <div className="kf-limit-form-row">
+                  <label className="kf-limit-field">
+                    <span>执行方式</span>
+                    <div className="kf-segmented">
+                      {(
+                        [
+                          ["auto", "自动"],
+                          ["desktop", "桌面版"],
+                          ["cli", "CLI"],
+                        ] as const
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`kf-seg-btn ${targetMode === val ? "is-active" : ""}`}
+                          onClick={() => setTargetMode(val)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </label>
+
+                  <label className="kf-limit-field is-grow">
+                    <span>定时时间</span>
+                    <input
+                      type="datetime-local"
+                      className="kf-limit-input ks-mono"
+                      value={scheduledAtInput}
+                      onChange={(e) => setScheduledAtInput(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <div className="kf-limit-quick">
+                  {limitStatus?.resetsAt && parseTimestamp(limitStatus.resetsAt) > Date.now() && (
+                    <button
+                      type="button"
+                      className="kf-btn is-ghost is-sm"
+                      onClick={() =>
+                        setScheduledAtInput(defaultResumeInputValue(limitStatus.resetsAt))
+                      }
+                    >
+                      恢复后 +2 分
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="kf-btn is-ghost is-sm"
+                    onClick={() =>
+                      setScheduledAtInput(toLocalDateTimeInputValue(Date.now() + 15 * 60_000))
+                    }
+                  >
+                    +15 分钟
+                  </button>
+                  <button
+                    type="button"
+                    className="kf-btn is-ghost is-sm"
+                    onClick={() =>
+                      setScheduledAtInput(toLocalDateTimeInputValue(Date.now() + 30 * 60_000))
+                    }
+                  >
+                    +30 分钟
+                  </button>
+                  <button
+                    type="button"
+                    className="kf-btn is-ghost is-sm"
+                    onClick={() =>
+                      setScheduledAtInput(toLocalDateTimeInputValue(Date.now() + 60 * 60_000))
+                    }
+                  >
+                    +1 小时
+                  </button>
+                </div>
+
+                <label className="kf-limit-field">
+                  <span>到点发送的继续指令</span>
+                  <input
+                    type="text"
+                    className="kf-limit-input"
+                    value={continuePrompt}
+                    onChange={(e) => setContinuePrompt(e.target.value)}
+                    placeholder={DEFAULT_CONTINUE_PROMPT}
+                  />
+                </label>
+
+                <div className="kf-limit-submit-row">
+                  <button
+                    type="button"
+                    className="kf-btn is-primary is-sm"
+                    disabled={savingSchedule || triggeringNow}
+                    onClick={() => void handleScheduleResume()}
+                  >
+                    <Clock size={12} /> {savingSchedule ? "保存中…" : "定时通知继续"}
+                  </button>
+                  <button
+                    type="button"
+                    className="kf-btn is-sm"
+                    disabled={savingSchedule || triggeringNow}
+                    onClick={() => void handleTriggerNow()}
+                  >
+                    <Send size={12} /> {triggeringNow ? "发送中…" : "立即通知继续"}
+                  </button>
+                  {editingSchedule && (
+                    <button
+                      type="button"
+                      className="kf-btn is-ghost is-sm"
+                      onClick={() => setEditingSchedule(false)}
+                    >
+                      取消编辑
+                    </button>
+                  )}
+                  <span className="kf-sd-dim kf-limit-keepalive">
+                    KeepFlow 保持运行时将按时自动投递
+                  </span>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
         {detail && s && detail.linkedCommitDetails.length > 0 && (
           <div className={`kf-collapse-panel ${commitsOpen ? "is-open" : ""}`}>
             <button

@@ -29,6 +29,9 @@ import type {
   ProjectWorkspaceDetail,
   ReviewReport,
   ScanReport,
+  ScheduledResumeJob,
+  ScheduleResumeInput,
+  SessionLimitStatus,
   TimelineEvent,
   UpsertNoteInput,
   UpsertProjectInput,
@@ -78,6 +81,22 @@ export const flowApi = {
     invoke("get_session_tool_group", { sessionId, groupIndex }),
   readSessionArtifact: (artifactPath: string): Promise<string> =>
     invoke("read_session_artifact", { artifactPath }),
+  checkSessionLimit: (sessionId: string): Promise<SessionLimitStatus> =>
+    invoke("check_session_limit", { sessionId }),
+  scheduleSessionResume: (input: ScheduleResumeInput): Promise<ScheduledResumeJob> =>
+    invoke("schedule_session_resume", { input }),
+  cancelSessionResume: (jobId: string): Promise<void> =>
+    invoke("cancel_session_resume", { jobId }),
+  triggerSessionResumeNow: (
+    sessionId: string,
+    targetMode: "auto" | "desktop" | "cli",
+    prompt: string,
+  ): Promise<ScheduledResumeJob> =>
+    invoke("trigger_session_resume_now", { sessionId, targetMode, prompt }),
+  listScheduledResumes: (): Promise<ScheduledResumeJob[]> =>
+    invoke("list_scheduled_resumes"),
+  onSessionResumeUpdated: (cb: (job: ScheduledResumeJob) => void) =>
+    listen<ScheduledResumeJob>("session-resume-updated", (e) => cb(e.payload)),
 
   // GitHub
   githubAuthStatus: (): Promise<GhAuthStatus> => invoke("github_auth_status"),

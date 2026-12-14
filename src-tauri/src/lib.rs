@@ -1,6 +1,7 @@
 mod git_scanner;
 mod github;
 mod models;
+mod session_resume;
 mod sessions;
 mod store;
 mod sync;
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use store::Store;
 use sync::KeepFlowSyncState;
-use tauri::{async_runtime, Manager, State};
+use tauri::{async_runtime, Emitter, Manager, State};
 
 #[tauri::command]
 fn get_dashboard(
@@ -290,15 +291,192 @@ async fn get_session_detail(
         let linked_commit_details = store
             .get_linked_commit_details(&session.id)
             .unwrap_or_default();
+        let settings = store.get_settings().ok();
+        let limit_status = if session.is_local {
+            settings
+                .as_ref()
+                .map(|st| session_resume::check_session_limit(&session, st))
+        } else {
+            None
+        };
+        let scheduled_resume = store
+            .get_latest_scheduled_resume_for_session(&session.id)
+            .unwrap_or(None);
         Ok(AiSessionDetail {
             session,
             messages,
             child_sessions,
             linked_commit_details,
+            limit_status,
+            scheduled_resume,
         })
     })
     .await
     .map_err(|e| format!("读取会话详情失败: {e}"))?
+}
+
+#[tauri::command]
+async fn check_session_limit(
+    store: State<'_, Arc<Store>>,
+    session_id: String,
+) -> Result<SessionLimitStatus, String> {
+    let store = Arc::clone(&store);
+    async_runtime::spawn_blocking(move || {
+        let session = store
+            .get_session_summary(&session_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "会话不存在".to_string())?;
+        let settings = store.get_settings().map_err(|e| e.to_string())?;
+        Ok(session_resume::check_session_limit(&session, &settings))
+    })
+    .await
+    .map_err(|e| format!("检查会话限制状态失败: {e}"))?
+}
+
+#[tauri::command]
+fn schedule_session_resume(
+    app: tauri::AppHandle,
+    store: State<'_, Arc<Store>>,
+    input: ScheduleResumeInput,
+) -> Result<ScheduledResumeJob, String> {
+    let session = store
+        .get_session_summary(&input.session_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "会话不存在".to_string())?;
+    if !session.is_local {
+        return Err("仅支持对本机会话设置定时继续".to_string());
+    }
+    let scheduled_dt = chrono::DateTime::parse_from_rfc3339(input.scheduled_at.trim())
+        .map_err(|_| "定时时间格式无效，请重新选择".to_string())?
+        .with_timezone(&chrono::Utc);
+    let target_mode = match input.target_mode.trim() {
+        "desktop" => "desktop",
+        "cli" => "cli",
+        _ => "auto",
+    }
+    .to_string();
+    let prompt = if input.prompt.trim().is_empty() {
+        session_resume::DEFAULT_CONTINUE_PROMPT.to_string()
+    } else {
+        input.prompt.trim().to_string()
+    };
+    let job = ScheduledResumeJob {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_id: session.id,
+        source: session.source,
+        external_id: session.external_id,
+        cwd: session.cwd,
+        target_mode,
+        scheduled_at: scheduled_dt.to_rfc3339(),
+        prompt,
+        status: "pending".to_string(),
+        last_result: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        executed_at: None,
+    };
+    store
+        .upsert_scheduled_resume(&job)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("session-resume-updated", &job);
+    Ok(job)
+}
+
+#[tauri::command]
+fn cancel_session_resume(
+    app: tauri::AppHandle,
+    store: State<'_, Arc<Store>>,
+    job_id: String,
+) -> Result<(), String> {
+    if let Some(updated) = store
+        .cancel_scheduled_resume(&job_id)
+        .map_err(|e| e.to_string())?
+    {
+        let _ = app.emit("session-resume-updated", &updated);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn trigger_session_resume_now(
+    app: tauri::AppHandle,
+    store: State<'_, Arc<Store>>,
+    session_id: String,
+    target_mode: String,
+    prompt: String,
+) -> Result<ScheduledResumeJob, String> {
+    let store = Arc::clone(&store);
+    let app_clone = app.clone();
+    async_runtime::spawn_blocking(move || {
+        let session = store
+            .get_session_summary(&session_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "会话不存在".to_string())?;
+        if !session.is_local {
+            return Err("仅支持对本机会话执行续接".to_string());
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let mode = match target_mode.trim() {
+            "desktop" => "desktop",
+            "cli" => "cli",
+            _ => "auto",
+        }
+        .to_string();
+        let prompt_clean = if prompt.trim().is_empty() {
+            session_resume::DEFAULT_CONTINUE_PROMPT.to_string()
+        } else {
+            prompt.trim().to_string()
+        };
+        let mut job = ScheduledResumeJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: session.id,
+            source: session.source,
+            external_id: session.external_id,
+            cwd: session.cwd,
+            target_mode: mode,
+            scheduled_at: now.clone(),
+            prompt: prompt_clean,
+            status: "running".to_string(),
+            last_result: Some("正在通知续接…".to_string()),
+            created_at: now.clone(),
+            executed_at: None,
+        };
+        store
+            .upsert_scheduled_resume(&job)
+            .map_err(|e| e.to_string())?;
+        let _ = app_clone.emit("session-resume-updated", &job);
+
+        let exec_res = session_resume::execute_session_resume(&job);
+        let done_at = chrono::Utc::now().to_rfc3339();
+        match exec_res {
+            Ok(msg) => {
+                job.status = "succeeded".to_string();
+                job.last_result = Some(msg);
+                job.executed_at = Some(done_at.clone());
+            }
+            Err(e) => {
+                job.status = "failed".to_string();
+                job.last_result = Some(e.to_string());
+                job.executed_at = Some(done_at.clone());
+            }
+        }
+        let _ = store.update_scheduled_resume_status(
+            &job.id,
+            &job.status,
+            job.last_result.as_deref(),
+            job.executed_at.as_deref(),
+        );
+        let _ = app_clone.emit("session-resume-updated", &job);
+        Ok(job)
+    })
+    .await
+    .map_err(|e| format!("触发续接失败: {e}"))?
+}
+
+#[tauri::command]
+fn list_scheduled_resumes(
+    store: State<'_, Arc<Store>>,
+) -> Result<Vec<ScheduledResumeJob>, String> {
+    store.list_scheduled_resumes().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -712,8 +890,44 @@ pub fn run() {
             app.manage(KeepFlowSyncState {
                 sync_dir: root.join(".private").join("sync"),
             });
-            app.manage(store);
+            app.manage(Arc::clone(&store));
             app.manage(gh);
+
+            // Background scheduler for timed session resume notifications (Codex / Claude Code / Antigravity)
+            let sched_store = Arc::clone(&store);
+            let sched_app = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let now_iso = chrono::Utc::now().to_rfc3339();
+                let due_jobs = match sched_store.list_due_scheduled_resumes(&now_iso) {
+                    Ok(jobs) if !jobs.is_empty() => jobs,
+                    _ => continue,
+                };
+                for job in due_jobs {
+                    if let Ok(Some(running)) = sched_store.update_scheduled_resume_status(
+                        &job.id,
+                        "running",
+                        Some("已到设定时间，正在发送继续指令…"),
+                        None,
+                    ) {
+                        let _ = sched_app.emit("session-resume-updated", &running);
+                    }
+                    let res = session_resume::execute_session_resume(&job);
+                    let done_at = chrono::Utc::now().to_rfc3339();
+                    let (status, msg) = match res {
+                        Ok(m) => ("succeeded", m),
+                        Err(e) => ("failed", e.to_string()),
+                    };
+                    if let Ok(Some(finished)) = sched_store.update_scheduled_resume_status(
+                        &job.id,
+                        status,
+                        Some(&msg),
+                        Some(&done_at),
+                    ) {
+                        let _ = sched_app.emit("session-resume-updated", &finished);
+                    }
+                }
+            });
 
             build_suite_main_window(
                 app,
@@ -747,6 +961,11 @@ pub fn run() {
             get_session_detail,
             get_session_tool_group,
             read_session_artifact,
+            check_session_limit,
+            schedule_session_resume,
+            cancel_session_resume,
+            trigger_session_resume_now,
+            list_scheduled_resumes,
             github_auth_status,
             github_save_token,
             github_clear_token,

@@ -181,11 +181,58 @@ pub struct AiToolCallDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionLimitStatus {
+    pub is_limited: bool,
+    pub had_limit_history: bool,
+    /// desktop | cli | unknown
+    pub client_kind: String,
+    pub reason: Option<String>,
+    pub raw_message: Option<String>,
+    pub limit_at: Option<String>,
+    pub resets_at: Option<String>,
+    pub detected_cli_available: bool,
+    /// auto | desktop | cli
+    pub recommended_mode: String,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledResumeJob {
+    pub id: String,
+    pub session_id: String,
+    pub source: String,
+    pub external_id: String,
+    pub cwd: String,
+    /// auto | desktop | cli
+    pub target_mode: String,
+    pub scheduled_at: String,
+    pub prompt: String,
+    /// pending | running | succeeded | failed | cancelled
+    pub status: String,
+    pub last_result: Option<String>,
+    pub created_at: String,
+    pub executed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleResumeInput {
+    pub session_id: String,
+    pub target_mode: String,
+    pub scheduled_at: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AiSessionDetail {
     pub session: AiSessionSummary,
     pub messages: Vec<AiSessionMessage>,
     pub child_sessions: Vec<AiSessionSummary>,
     pub linked_commit_details: Vec<GitCommitRecord>,
+    pub limit_status: Option<SessionLimitStatus>,
+    pub scheduled_resume: Option<ScheduledResumeJob>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

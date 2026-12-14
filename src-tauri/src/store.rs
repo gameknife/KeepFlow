@@ -254,6 +254,23 @@ CREATE TABLE IF NOT EXISTS checklist_items (
     sort_order INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS scheduled_session_resumes (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    cwd TEXT NOT NULL DEFAULT '',
+    target_mode TEXT NOT NULL DEFAULT 'auto',
+    scheduled_at TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    last_result TEXT,
+    created_at TEXT NOT NULL,
+    executed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sched_resume_session ON scheduled_session_resumes(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sched_resume_status ON scheduled_session_resumes(status, scheduled_at ASC);
 "#;
 
 pub fn normalize_path_key(raw: &str) -> String {
@@ -3832,6 +3849,147 @@ fn compute_source_statuses(conn: &Connection, settings: &AppSettings) -> Result<
         });
     }
     Ok(out)
+}
+
+impl Store {
+    pub fn upsert_scheduled_resume(&self, job: &ScheduledResumeJob) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        // Cancel any previous pending jobs for the same session so only one active timer exists per session.
+        conn.execute(
+            "UPDATE scheduled_session_resumes SET status = 'cancelled'
+             WHERE session_id = ?1 AND status = 'pending' AND id != ?2",
+            params![job.session_id, job.id],
+        )?;
+        conn.execute(
+            "INSERT INTO scheduled_session_resumes (
+                id, session_id, source, external_id, cwd, target_mode,
+                scheduled_at, prompt, status, last_result, created_at, executed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                target_mode = excluded.target_mode,
+                scheduled_at = excluded.scheduled_at,
+                prompt = excluded.prompt,
+                status = excluded.status,
+                last_result = excluded.last_result,
+                executed_at = excluded.executed_at",
+            params![
+                job.id,
+                job.session_id,
+                job.source,
+                job.external_id,
+                job.cwd,
+                job.target_mode,
+                job.scheduled_at,
+                job.prompt,
+                job.status,
+                job.last_result,
+                job.created_at,
+                job.executed_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_latest_scheduled_resume_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ScheduledResumeJob>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, session_id, source, external_id, cwd, target_mode,
+                        scheduled_at, prompt, status, last_result, created_at, executed_at
+                 FROM scheduled_session_resumes
+                 WHERE session_id = ?1 AND status != 'cancelled'
+                 ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                          created_at DESC
+                 LIMIT 1",
+                [session_id],
+                row_to_scheduled_resume,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_scheduled_resumes(&self) -> Result<Vec<ScheduledResumeJob>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, source, external_id, cwd, target_mode,
+                    scheduled_at, prompt, status, last_result, created_at, executed_at
+             FROM scheduled_session_resumes
+             WHERE status != 'cancelled'
+             ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                      scheduled_at ASC
+             LIMIT 100",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_scheduled_resume)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_due_scheduled_resumes(&self, now_iso: &str) -> Result<Vec<ScheduledResumeJob>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, source, external_id, cwd, target_mode,
+                    scheduled_at, prompt, status, last_result, created_at, executed_at
+             FROM scheduled_session_resumes
+             WHERE status = 'pending' AND scheduled_at <= ?1
+             ORDER BY scheduled_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([now_iso], row_to_scheduled_resume)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_scheduled_resume_status(
+        &self,
+        id: &str,
+        status: &str,
+        last_result: Option<&str>,
+        executed_at: Option<&str>,
+    ) -> Result<Option<ScheduledResumeJob>> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE scheduled_session_resumes
+             SET status = ?2, last_result = ?3, executed_at = COALESCE(?4, executed_at)
+             WHERE id = ?1",
+            params![id, status, last_result, executed_at],
+        )?;
+        let row = conn
+            .query_row(
+                "SELECT id, session_id, source, external_id, cwd, target_mode,
+                        scheduled_at, prompt, status, last_result, created_at, executed_at
+                 FROM scheduled_session_resumes
+                 WHERE id = ?1",
+                [id],
+                row_to_scheduled_resume,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn cancel_scheduled_resume(&self, id: &str) -> Result<Option<ScheduledResumeJob>> {
+        self.update_scheduled_resume_status(id, "cancelled", Some("已手动取消"), None)
+    }
+}
+
+fn row_to_scheduled_resume(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledResumeJob> {
+    Ok(ScheduledResumeJob {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        source: r.get(2)?,
+        external_id: r.get(3)?,
+        cwd: r.get(4)?,
+        target_mode: r.get(5)?,
+        scheduled_at: r.get(6)?,
+        prompt: r.get(7)?,
+        status: r.get(8)?,
+        last_result: r.get(9)?,
+        created_at: r.get(10)?,
+        executed_at: r.get(11)?,
+    })
 }
 
 #[cfg(test)]
