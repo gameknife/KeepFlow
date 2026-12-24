@@ -6,6 +6,7 @@ import {
   FolderGit2,
   GitPullRequest,
   MessageSquareText,
+  Route,
   Sunrise,
 } from "lucide-react";
 import {
@@ -31,6 +32,7 @@ import {
   flowWindowActions,
   isTauriRuntime,
 } from "./api";
+import { ChronicleView } from "./components/ChronicleView";
 import { CollabView } from "./components/CollabView";
 import {
   CreateIssueDrawer,
@@ -66,6 +68,7 @@ export function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [privacyMasked, setPrivacyMasked] = useState(false);
   const [view, setView] = useState<FlowView>("overview");
+  const [chronicleProjectId, setChronicleProjectId] = useState<string | null>(null);
 
   const [dashboard, setDashboard] = useState<DashboardOverview | null>(null);
   const [projects, setProjects] = useState<ProjectCardView[]>([]);
@@ -295,6 +298,7 @@ export function App() {
                 ["projects", "项目", FolderGit2, dashboard?.dirtyProjects ?? 0],
                 ["sessions", "会话", MessageSquareText, 0],
                 ["collab", "协作", GitPullRequest, totalOpenCollab],
+                ["chronicle", "演进", Route, 0],
                 ["review", "复盘", BookOpen, 0],
               ] as const
             ).map(([id, label, Icon, badge]) => (
@@ -417,6 +421,10 @@ export function App() {
               onOpenIssueDetail={(issue) => setActiveIssue(issue)}
               onOpenPrDetail={(pr) => setActivePr(pr)}
               onOpenNoteEditor={(pid, note) => setNoteEditorState({ open: true, projectId: pid, note })}
+              onOpenChronicle={(pid) => {
+                setChronicleProjectId(pid);
+                setView("chronicle");
+              }}
               onMergeProjects={async (ids) => {
                 try {
                   const kept = await flowApi.mergeProjects(ids);
@@ -458,6 +466,22 @@ export function App() {
               onOpenCreatePr={(pid) => setCreatePrState({ open: true, projectId: pid })}
               onOpenIssueDetail={(issue) => setActiveIssue(issue)}
               onOpenPrDetail={(pr) => setActivePr(pr)}
+            />
+          )}
+
+          {view === "chronicle" && (
+            <ChronicleView
+              projects={projects}
+              initialProjectId={chronicleProjectId}
+              privacyMasked={privacyMasked}
+              resolvedTheme={resolvedTheme}
+              refreshToken={refreshToken}
+              onOpenSession={(sid) => setActiveSessionId(sid)}
+              onRefreshProjectGit={async (pid) => {
+                await flowApi.refreshProjectGit(pid);
+                await loadCoreData();
+              }}
+              onToast={showToast}
             />
           )}
 

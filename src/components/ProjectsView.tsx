@@ -26,6 +26,7 @@ interface Props {
   onOpenIssueDetail: (issue: GhIssueRecord) => void;
   onOpenPrDetail: (pr: GhPrRecord) => void;
   onOpenNoteEditor: (projectId: string, note?: DevNoteRecord) => void;
+  onOpenChronicle: (projectId: string) => void;
   onMergeProjects: (projectIds: string[]) => Promise<void>;
   onToast: (msg: string, isError?: boolean) => void;
 }
@@ -48,6 +49,7 @@ export function ProjectsView({
   onOpenIssueDetail,
   onOpenPrDetail,
   onOpenNoteEditor,
+  onOpenChronicle,
   onMergeProjects,
   onToast,
 }: Props) {
@@ -69,6 +71,7 @@ export function ProjectsView({
         onOpenIssueDetail={onOpenIssueDetail}
         onOpenPrDetail={onOpenPrDetail}
         onOpenNoteEditor={onOpenNoteEditor}
+        onOpenChronicle={onOpenChronicle}
         onToast={onToast}
       />
     );

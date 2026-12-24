@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 pub struct Store {
@@ -17,6 +17,7 @@ pub struct Store {
 
 const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS kv_settings (
@@ -160,6 +161,15 @@ CREATE TABLE IF NOT EXISTS scan_cursors (
     source TEXT NOT NULL,
     mtime_ms INTEGER NOT NULL,
     file_size INTEGER NOT NULL,
+    scanned_at TEXT NOT NULL,
+    content_sig TEXT
+);
+
+CREATE TABLE IF NOT EXISTS git_scan_cursors (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    head_hash TEXT NOT NULL,
+    since_days INTEGER NOT NULL,
+    max_count INTEGER NOT NULL,
     scanned_at TEXT NOT NULL
 );
 
@@ -271,6 +281,21 @@ CREATE TABLE IF NOT EXISTS scheduled_session_resumes (
 );
 CREATE INDEX IF NOT EXISTS idx_sched_resume_session ON scheduled_session_resumes(session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sched_resume_status ON scheduled_session_resumes(status, scheduled_at ASC);
+
+CREATE TABLE IF NOT EXISTS chronicle_drafts (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    scope_keyword TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    subtitle TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    cover_image_id TEXT,
+    selected_milestone_ids_json TEXT NOT NULL DEFAULT '[]',
+    overrides_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    UNIQUE(project_id, scope_keyword)
+);
+CREATE INDEX IF NOT EXISTS idx_chronicle_drafts_project ON chronicle_drafts(project_id, updated_at DESC);
 "#;
 
 pub fn normalize_path_key(raw: &str) -> String {
@@ -523,6 +548,18 @@ fn migrate_schema(conn: &Connection, machine_id: &str, default_dev_name: &str) -
         params![machine_id, default_dev_name],
     );
 
+    let mut cursor_cols = BTreeSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(scan_cursors)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in rows.flatten() {
+            cursor_cols.insert(col);
+        }
+    }
+    if !cursor_cols.contains("content_sig") {
+        conn.execute("ALTER TABLE scan_cursors ADD COLUMN content_sig TEXT", [])?;
+    }
+
     let current_ver: i32 = conn
         .query_row(
             "SELECT value FROM kv_settings WHERE key = 'session_index_schema_version'",
@@ -560,10 +597,41 @@ fn migrate_schema(conn: &Connection, machine_id: &str, default_dev_name: &str) -
             params![TIMESTAMP_FORMAT_VERSION.to_string(), now_utc_iso()],
         )?;
     }
+
+    let fts_ver: i32 = conn
+        .query_row(
+            "SELECT value FROM kv_settings WHERE key = 'fts_rowid_index_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+    if fts_ver < FTS_ROWID_INDEX_VERSION {
+        rebuild_fts_aligned_to_session_rowids(conn)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings(key, value, updated_at)
+             VALUES('fts_rowid_index_version', ?1, ?2)",
+            params![FTS_ROWID_INDEX_VERSION.to_string(), now_utc_iso()],
+        )?;
+    }
     Ok(())
 }
 
 const TIMESTAMP_FORMAT_VERSION: i32 = 1;
+const FTS_ROWID_INDEX_VERSION: i32 = 1;
+
+fn rebuild_fts_aligned_to_session_rowids(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM ai_session_fts", [])?;
+    tx.execute(
+        "INSERT INTO ai_session_fts(rowid, session_id, title, summary, body, cwd)
+         SELECT rowid, id, title, summary, searchable_body, cwd FROM ai_sessions",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
 
 /// 一次性把库里已有的会话、提交时间统一成 canonical_utc 的写法。
 fn normalize_stored_timestamps(conn: &Connection) -> Result<()> {
@@ -741,9 +809,19 @@ impl Store {
         Ok(val)
     }
 
+    #[cfg(test)]
     pub fn upsert_project(&self, input: UpsertProjectInput) -> Result<ProjectRecord> {
+        let (proj, _) = self.upsert_project_with_change(input)?;
+        Ok(proj)
+    }
+
+    pub fn upsert_project_with_change(
+        &self,
+        input: UpsertProjectInput,
+    ) -> Result<(ProjectRecord, bool)> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
+        let mut changed = false;
         // 先按 id，再按 GitHub 仓库，最后按本机目录找已有项目。
         // 仓库没对上时也要再按目录找一次：先扫到本地目录、后来才加上远端的项目，
         // 以前会因此被建成第二个同名项目。
@@ -794,31 +872,59 @@ impl Store {
                 .as_deref()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            conn.execute(
-                "UPDATE projects SET
-                    name = ?2,
-                    description = COALESCE(?3, description),
-                    group_name = COALESCE(?4, group_name),
-                    lifecycle_status = COALESCE(?5, lifecycle_status),
-                    github_repo = COALESCE(?6, github_repo),
-                    progress_mode = COALESCE(?7, progress_mode),
-                    progress_value = COALESCE(?8, progress_value),
-                    pinned = COALESCE(?9, pinned),
-                    updated_at = ?10
-                 WHERE id = ?1",
-                params![
-                    id,
-                    input.name.trim(),
-                    input.description.as_deref(),
-                    input.group_name.as_deref(),
-                    input.lifecycle_status.as_deref(),
-                    clean_repo.as_deref(),
-                    input.progress_mode.as_deref(),
-                    input.progress_value,
-                    input.pinned.map(|b| if b { 1 } else { 0 }),
-                    now
-                ],
-            )?;
+            let prev = read_project_by_id(&conn, &id)?;
+            let needs_update = match prev {
+                Some(ref p) => {
+                    let next_name = input.name.trim();
+                    let next_desc = input.description.as_deref().unwrap_or(&p.description);
+                    let next_group = input.group_name.as_deref().unwrap_or(&p.group_name);
+                    let next_life = input
+                        .lifecycle_status
+                        .as_deref()
+                        .unwrap_or(&p.lifecycle_status);
+                    let next_repo = clean_repo.as_deref().or(p.github_repo.as_deref());
+                    let next_mode = input.progress_mode.as_deref().unwrap_or(&p.progress_mode);
+                    let next_val = input.progress_value.unwrap_or(p.progress_value);
+                    let next_pin = input.pinned.unwrap_or(p.pinned);
+                    p.name != next_name
+                        || p.description != next_desc
+                        || p.group_name != next_group
+                        || p.lifecycle_status != next_life
+                        || p.github_repo.as_deref() != next_repo
+                        || p.progress_mode != next_mode
+                        || p.progress_value != next_val
+                        || p.pinned != next_pin
+                }
+                None => true,
+            };
+            if needs_update {
+                conn.execute(
+                    "UPDATE projects SET
+                        name = ?2,
+                        description = COALESCE(?3, description),
+                        group_name = COALESCE(?4, group_name),
+                        lifecycle_status = COALESCE(?5, lifecycle_status),
+                        github_repo = COALESCE(?6, github_repo),
+                        progress_mode = COALESCE(?7, progress_mode),
+                        progress_value = COALESCE(?8, progress_value),
+                        pinned = COALESCE(?9, pinned),
+                        updated_at = ?10
+                     WHERE id = ?1",
+                    params![
+                        id,
+                        input.name.trim(),
+                        input.description.as_deref(),
+                        input.group_name.as_deref(),
+                        input.lifecycle_status.as_deref(),
+                        clean_repo.as_deref(),
+                        input.progress_mode.as_deref(),
+                        input.progress_value,
+                        input.pinned.map(|b| if b { 1 } else { 0 }),
+                        now
+                    ],
+                )?;
+                changed = true;
+            }
             id
         } else {
             let id = Uuid::new_v4().to_string();
@@ -857,6 +963,7 @@ impl Store {
                     now
                 ],
             )?;
+            changed = true;
             id
         };
 
@@ -864,41 +971,76 @@ impl Store {
             let trimmed = lp.trim();
             if !trimmed.is_empty() {
                 let norm = normalize_path_key(trimmed);
-                conn.execute(
-                    "UPDATE project_path_bindings SET is_primary = 0 WHERE project_id = ?1 AND machine_id = ?2",
-                    params![project_id, self.machine_id],
-                )?;
-                conn.execute(
-                    "INSERT INTO project_path_bindings(id, project_id, machine_id, local_path, normalized_path, is_primary, is_alias)
-                     VALUES(?1, ?2, ?3, ?4, ?5, 1, 0)
-                     ON CONFLICT(project_id, machine_id, normalized_path)
-                     DO UPDATE SET local_path = excluded.local_path, is_primary = 1, is_alias = 0",
-                    params![Uuid::new_v4().to_string(), project_id, self.machine_id, trimmed, norm],
-                )?;
+                let existing_primary: Option<(String, String, i32, i32)> = conn
+                    .query_row(
+                        "SELECT local_path, normalized_path, is_primary, is_alias
+                         FROM project_path_bindings
+                         WHERE project_id = ?1 AND machine_id = ?2 AND normalized_path = ?3",
+                        params![project_id, self.machine_id, norm],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                let same_primary = matches!(
+                    existing_primary,
+                    Some((ref old_lp, _, 1, 0)) if old_lp == trimmed
+                );
+                if !same_primary {
+                    conn.execute(
+                        "UPDATE project_path_bindings SET is_primary = 0 WHERE project_id = ?1 AND machine_id = ?2",
+                        params![project_id, self.machine_id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO project_path_bindings(id, project_id, machine_id, local_path, normalized_path, is_primary, is_alias)
+                         VALUES(?1, ?2, ?3, ?4, ?5, 1, 0)
+                         ON CONFLICT(project_id, machine_id, normalized_path)
+                         DO UPDATE SET local_path = excluded.local_path, is_primary = 1, is_alias = 0",
+                        params![Uuid::new_v4().to_string(), project_id, self.machine_id, trimmed, norm],
+                    )?;
+                    changed = true;
+                }
             }
         }
 
         if let Some(aliases) = input.alias_paths {
-            conn.execute(
-                "DELETE FROM project_path_bindings WHERE project_id = ?1 AND machine_id = ?2 AND is_alias = 1",
-                params![project_id, self.machine_id],
-            )?;
-            for raw_alias in aliases {
-                let trimmed = raw_alias.trim();
-                if trimmed.is_empty() {
-                    continue;
+            let existing_aliases: BTreeSet<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT normalized_path FROM project_path_bindings
+                     WHERE project_id = ?1 AND machine_id = ?2 AND is_alias = 1",
+                )?;
+                let rows = stmt.query_map(params![project_id, self.machine_id], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                rows.flatten().collect()
+            };
+            let next_aliases: Vec<(String, String)> = aliases
+                .into_iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .map(|a| {
+                    let n = normalize_path_key(&a);
+                    (a, n)
+                })
+                .collect();
+            let next_norms: BTreeSet<String> = next_aliases.iter().map(|(_, n)| n.clone()).collect();
+            if existing_aliases != next_norms {
+                conn.execute(
+                    "DELETE FROM project_path_bindings WHERE project_id = ?1 AND machine_id = ?2 AND is_alias = 1",
+                    params![project_id, self.machine_id],
+                )?;
+                for (trimmed, norm) in next_aliases {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO project_path_bindings(id, project_id, machine_id, local_path, normalized_path, is_primary, is_alias)
+                         VALUES(?1, ?2, ?3, ?4, ?5, 0, 1)",
+                        params![Uuid::new_v4().to_string(), project_id, self.machine_id, trimmed, norm],
+                    );
                 }
-                let norm = normalize_path_key(trimmed);
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO project_path_bindings(id, project_id, machine_id, local_path, normalized_path, is_primary, is_alias)
-                     VALUES(?1, ?2, ?3, ?4, ?5, 0, 1)",
-                    params![Uuid::new_v4().to_string(), project_id, self.machine_id, trimmed, norm],
-                );
+                changed = true;
             }
         }
 
-        read_project_by_id(&conn, &project_id)?
-            .ok_or_else(|| anyhow::anyhow!("项目写入后读取失败"))
+        let rec = read_project_by_id(&conn, &project_id)?
+            .ok_or_else(|| anyhow::anyhow!("项目写入后读取失败"))?;
+        Ok((rec, changed))
     }
 
     pub fn delete_project(&self, project_id: &str) -> Result<()> {
@@ -985,34 +1127,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn save_git_status(&self, snap: &GitStatusSnapshot) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let dirty_json = serde_json::to_string(&snap.dirty_files)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO git_status_snapshot(
-                project_id, branch, ahead, behind, staged_count, modified_count,
-                untracked_count, stash_count, dirty_files_json,
-                last_commit_hash, last_commit_subject, last_commit_at, checked_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
-                snap.project_id,
-                snap.branch,
-                snap.ahead,
-                snap.behind,
-                snap.staged_count,
-                snap.modified_count,
-                snap.untracked_count,
-                snap.stash_count,
-                dirty_json,
-                snap.last_commit_hash,
-                snap.last_commit_subject,
-                canonical_utc_opt(snap.last_commit_at.as_deref()),
-                canonical_utc(&snap.checked_at),
-            ],
-        )?;
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub fn save_git_commits(&self, commits: &[GitCommitRecord]) -> Result<usize> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -1046,6 +1161,7 @@ impl Store {
         Ok(count)
     }
 
+    #[cfg(test)]
     pub fn get_scan_cursor(&self, file_path: &str) -> Result<Option<(i64, i64)>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -1057,27 +1173,194 @@ impl Store {
         .map_err(Into::into)
     }
 
-    pub fn set_scan_cursor(
-        &self,
-        file_path: &str,
-        source: &str,
-        mtime_ms: i64,
-        file_size: i64,
-    ) -> Result<()> {
+    pub fn load_scan_cursors(&self) -> Result<HashMap<String, (i64, i64, Option<String>)>> {
         let conn = self.conn.lock().unwrap();
-        let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT OR REPLACE INTO scan_cursors(file_path, source, mtime_ms, file_size, scanned_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![file_path, source, mtime_ms, file_size, now],
+        let mut stmt = conn.prepare(
+            "SELECT file_path, mtime_ms, file_size, content_sig FROM scan_cursors",
         )?;
-        Ok(())
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ),
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+        Ok(map)
     }
 
     pub fn clear_scan_cursors(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM scan_cursors", [])?;
         Ok(())
+    }
+
+    pub fn load_git_scan_caches(
+        &self,
+        project_id: &str,
+    ) -> Result<(Option<GitStatusSnapshot>, Option<(String, i32, usize)>)> {
+        let conn = self.conn.lock().unwrap();
+        let snap = read_git_status(&conn, project_id)?;
+        let cursor = conn
+            .query_row(
+                "SELECT head_hash, since_days, max_count FROM git_scan_cursors WHERE project_id = ?1",
+                [project_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as usize,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok((snap, cursor))
+    }
+
+    pub fn load_all_git_scan_caches(
+        &self,
+    ) -> Result<(
+        HashMap<String, GitStatusSnapshot>,
+        HashMap<String, (String, i32, usize)>,
+    )> {
+        let conn = self.conn.lock().unwrap();
+        let mut snaps = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, branch, ahead, behind, staged_count, modified_count,
+                        untracked_count, stash_count, dirty_files_json,
+                        last_commit_hash, last_commit_subject, last_commit_at, checked_at
+                 FROM git_status_snapshot",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let dirty_json: String = r.get(8)?;
+                let dirty_files = serde_json::from_str(&dirty_json).unwrap_or_default();
+                Ok(GitStatusSnapshot {
+                    project_id: r.get(0)?,
+                    branch: r.get(1)?,
+                    ahead: r.get(2)?,
+                    behind: r.get(3)?,
+                    staged_count: r.get(4)?,
+                    modified_count: r.get(5)?,
+                    untracked_count: r.get(6)?,
+                    stash_count: r.get(7)?,
+                    dirty_files,
+                    last_commit_hash: r.get(9)?,
+                    last_commit_subject: r.get(10)?,
+                    last_commit_at: r.get(11)?,
+                    checked_at: r.get(12)?,
+                })
+            })?;
+            for s in rows.flatten() {
+                snaps.insert(s.project_id.clone(), s);
+            }
+        }
+        let mut cursors = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, head_hash, since_days, max_count FROM git_scan_cursors",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i32>(2)?,
+                        r.get::<_, i64>(3)?.max(0) as usize,
+                    ),
+                ))
+            })?;
+            for row in rows.flatten() {
+                cursors.insert(row.0, row.1);
+            }
+        }
+        Ok((snaps, cursors))
+    }
+
+    pub fn save_git_scan_batch(
+        &self,
+        items: &[(GitStatusSnapshot, Vec<GitCommitRecord>, Option<(String, i32, usize)>)],
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let mut total_commits = 0usize;
+        {
+            let mut status_stmt = tx.prepare(
+                "INSERT OR REPLACE INTO git_status_snapshot(
+                    project_id, branch, ahead, behind, staged_count, modified_count,
+                    untracked_count, stash_count, dirty_files_json,
+                    last_commit_hash, last_commit_subject, last_commit_at, checked_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            )?;
+            let mut commit_stmt = tx.prepare(
+                "INSERT OR REPLACE INTO git_commits_cache(
+                    project_id, hash, short_hash, author, committed_at, day_key,
+                    subject, additions, deletions, files_json
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            )?;
+            let mut cursor_stmt = tx.prepare(
+                "INSERT OR REPLACE INTO git_scan_cursors(
+                    project_id, head_hash, since_days, max_count, scanned_at
+                 ) VALUES(?1,?2,?3,?4,?5)",
+            )?;
+            for (snap, commits, cursor) in items {
+                let dirty_json = serde_json::to_string(&snap.dirty_files)?;
+                status_stmt.execute(params![
+                    snap.project_id,
+                    snap.branch,
+                    snap.ahead,
+                    snap.behind,
+                    snap.staged_count,
+                    snap.modified_count,
+                    snap.untracked_count,
+                    snap.stash_count,
+                    dirty_json,
+                    snap.last_commit_hash,
+                    snap.last_commit_subject,
+                    canonical_utc_opt(snap.last_commit_at.as_deref()),
+                    canonical_utc(&snap.checked_at),
+                ])?;
+                for c in commits {
+                    let day_key = day_key_from_iso(&c.committed_at);
+                    let files_json = serde_json::to_string(&c.files)?;
+                    commit_stmt.execute(params![
+                        c.project_id,
+                        c.hash,
+                        c.short_hash,
+                        c.author,
+                        canonical_utc(&c.committed_at),
+                        day_key,
+                        c.subject,
+                        c.additions,
+                        c.deletions,
+                        files_json,
+                    ])?;
+                    total_commits += 1;
+                }
+                if let Some((head_hash, since_days, max_count)) = cursor {
+                    cursor_stmt.execute(params![
+                        snap.project_id,
+                        head_hash,
+                        since_days,
+                        *max_count as i64,
+                        now,
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(total_commits)
     }
 
     /// Resolve a session cwd/workspace path to a known project_id using:
@@ -1106,125 +1389,99 @@ impl Store {
         Ok(PathMatcher::new(bindings, projects))
     }
 
+    #[cfg(test)]
     pub fn upsert_ai_session(
         &self,
         session: &AiSessionSummary,
         searchable_body: &str,
     ) -> Result<()> {
         let default_dev = self.current_device_name();
-        let origin_mid = if session.origin_machine_id.trim().is_empty() {
-            self.machine_id.as_str()
-        } else {
-            session.origin_machine_id.trim()
-        };
-        let origin_mname = if session.origin_machine_name.trim().is_empty() {
-            default_dev.as_str()
-        } else {
-            session.origin_machine_name.trim()
-        };
-
-        let started_at = canonical_utc(&session.started_at);
-        let ended_at = canonical_utc(&session.ended_at);
         let conn = self.conn.lock().unwrap();
-        let norm_cwd = normalize_path_key(&session.cwd);
-        let day_key = day_key_from_iso(&ended_at);
-        let files_json = serde_json::to_string(&session.modified_files)?;
-        let artifacts_json = serde_json::to_string(&session.artifacts)?;
-
-        conn.execute(
-            "INSERT INTO ai_sessions(
-                id, source, external_id, project_id, parent_session_id,
-                title, summary, searchable_body, cwd, normalized_cwd,
-                git_branch, model, turn_count, token_input, token_cache_read,
-                token_cache_write, token_output,
-                modified_files_json, artifacts_json, started_at, ended_at, day_key, raw_file_path,
-                origin_machine_id, origin_machine_name, first_prompt
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
-             ON CONFLICT(source, external_id) DO UPDATE SET
-                project_id = COALESCE(excluded.project_id, ai_sessions.project_id),
-                parent_session_id = excluded.parent_session_id,
-                title = excluded.title,
-                summary = excluded.summary,
-                first_prompt = excluded.first_prompt,
-                searchable_body = excluded.searchable_body,
-                cwd = excluded.cwd,
-                normalized_cwd = excluded.normalized_cwd,
-                git_branch = COALESCE(excluded.git_branch, ai_sessions.git_branch),
-                model = COALESCE(excluded.model, ai_sessions.model),
-                turn_count = excluded.turn_count,
-                token_input = excluded.token_input,
-                token_cache_read = excluded.token_cache_read,
-                token_cache_write = excluded.token_cache_write,
-                token_output = excluded.token_output,
-                modified_files_json = excluded.modified_files_json,
-                artifacts_json = excluded.artifacts_json,
-                started_at = excluded.started_at,
-                ended_at = excluded.ended_at,
-                day_key = excluded.day_key,
-                raw_file_path = excluded.raw_file_path,
-                origin_machine_id = CASE WHEN trim(ai_sessions.origin_machine_id) = '' THEN excluded.origin_machine_id ELSE ai_sessions.origin_machine_id END,
-                origin_machine_name = CASE WHEN trim(ai_sessions.origin_machine_name) = '' OR ai_sessions.origin_machine_id = excluded.origin_machine_id THEN excluded.origin_machine_name ELSE ai_sessions.origin_machine_name END",
-            params![
-                session.id,
-                session.source,
-                session.external_id,
-                session.project_id,
-                session.parent_session_id,
-                session.title,
-                session.summary,
-                searchable_body,
-                session.cwd,
-                norm_cwd,
-                session.git_branch,
-                session.model,
-                session.turn_count,
-                session.token_input,
-                session.token_cache_read,
-                session.token_cache_write,
-                session.token_output,
-                files_json,
-                artifacts_json,
-                started_at,
-                ended_at,
-                day_key,
-                session.raw_file_path,
-                origin_mid,
-                origin_mname,
-                session.first_prompt,
-            ],
-        )?;
-
-        let actual_id: String = conn.query_row(
-            "SELECT id FROM ai_sessions WHERE source = ?1 AND external_id = ?2",
-            params![session.source, session.external_id],
-            |r| r.get(0),
-        )?;
-
-        conn.execute(
-            "DELETE FROM ai_session_fts WHERE session_id = ?1",
-            [&actual_id],
-        )?;
-        conn.execute(
-            "INSERT INTO ai_session_fts(session_id, title, summary, body, cwd) VALUES(?1,?2,?3,?4,?5)",
-            params![actual_id, session.title, session.summary, searchable_body, session.cwd],
-        )?;
-        Ok(())
+        upsert_ai_session_on_conn(
+            &conn,
+            &self.machine_id,
+            &default_dev,
+            session,
+            searchable_body,
+        )
     }
 
-    pub fn rebind_unmatched_sessions(&self) -> Result<usize> {
-        let matcher = self.build_path_matcher()?;
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, cwd, project_id, modified_files_json FROM ai_sessions",
-        )?;
-        let rows: Vec<(String, String, Option<String>, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<std::result::Result<_, _>>()?;
-        drop(stmt);
+    pub fn upsert_ai_sessions_batch(
+        &self,
+        sessions_with_body: &[(AiSessionSummary, String)],
+        cursors: &[(String, String, i64, i64, Option<String>)],
+    ) -> Result<(usize, BTreeSet<String>)> {
+        if sessions_with_body.is_empty() && cursors.is_empty() {
+            return Ok((0, BTreeSet::new()));
+        }
+        let default_dev = self.current_device_name();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let mut indexed = 0usize;
+        let mut touched_projects = BTreeSet::new();
+        for (session, searchable_body) in sessions_with_body {
+            if upsert_ai_session_on_conn(
+                &tx,
+                &self.machine_id,
+                &default_dev,
+                session,
+                searchable_body,
+            )
+            .is_ok()
+            {
+                indexed += 1;
+                if let Some(ref pid) = session.project_id {
+                    touched_projects.insert(pid.clone());
+                }
+            }
+        }
+        if !cursors.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO scan_cursors(file_path, source, mtime_ms, file_size, scanned_at, content_sig)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (file_path, source, mtime_ms, file_size, content_sig) in cursors {
+                stmt.execute(params![
+                    file_path,
+                    source,
+                    mtime_ms,
+                    file_size,
+                    now,
+                    content_sig.as_deref(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok((indexed, touched_projects))
+    }
 
-        let mut updated = 0usize;
+    pub fn rebind_sessions_with_projects(
+        &self,
+        unmatched_only: bool,
+    ) -> Result<(usize, BTreeSet<String>)> {
+        let matcher = self.build_path_matcher()?;
+        let mut conn = self.conn.lock().unwrap();
+        let sql = if unmatched_only {
+            "SELECT id, cwd, project_id, modified_files_json FROM ai_sessions WHERE project_id IS NULL"
+        } else {
+            "SELECT id, cwd, project_id, modified_files_json FROM ai_sessions"
+        };
+        let rows: Vec<(String, String, Option<String>, String)> = {
+            let mut stmt = conn.prepare(sql)?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            mapped
+        };
+
+        let mut updates: Vec<(Option<String>, String, String, bool)> = Vec::new();
+        let mut touched_projects = BTreeSet::new();
         for (sid, cwd, current_pid, files_json) in rows {
             let resolved = matcher.resolve(&cwd, None);
+            if unmatched_only && resolved.is_none() {
+                continue;
+            }
             let effective_pid = resolved.as_deref().or(current_pid.as_deref());
             let roots = matcher.project_roots_for(effective_pid, &cwd);
             let orig_files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
@@ -1234,25 +1491,58 @@ impl Store {
 
             if pid_changed || files_changed {
                 let new_pid = if pid_changed {
-                    resolved.as_deref()
+                    resolved.clone()
                 } else {
-                    current_pid.as_deref()
+                    current_pid.clone()
                 };
+                if let Some(ref pid) = new_pid {
+                    touched_projects.insert(pid.clone());
+                }
+                if pid_changed {
+                    if let Some(ref old_pid) = current_pid {
+                        touched_projects.insert(old_pid.clone());
+                    }
+                }
                 let new_files_json = serde_json::to_string(&filtered)?;
-                conn.execute(
-                    "UPDATE ai_sessions SET project_id = ?1, modified_files_json = ?2 WHERE id = ?3",
-                    params![new_pid, new_files_json, sid],
-                )?;
+                updates.push((new_pid, new_files_json, sid, pid_changed));
+            }
+        }
+
+        if updates.is_empty() {
+            return Ok((0, touched_projects));
+        }
+
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE ai_sessions SET project_id = ?1, modified_files_json = ?2 WHERE id = ?3",
+            )?;
+            for (new_pid, new_files_json, sid, pid_changed) in updates {
+                stmt.execute(params![new_pid, new_files_json, sid])?;
                 if pid_changed {
                     updated += 1;
                 }
             }
         }
-        Ok(updated)
+        tx.commit()?;
+        Ok((updated, touched_projects))
     }
 
     pub fn rebuild_session_commit_links(&self) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        self.rebuild_session_commit_links_for_projects(None)
+    }
+
+    pub fn rebuild_session_commit_links_for_projects(
+        &self,
+        project_ids: Option<&BTreeSet<String>>,
+    ) -> Result<usize> {
+        if let Some(pids) = project_ids {
+            if pids.is_empty() {
+                return Ok(0);
+            }
+        }
+        let mut conn = self.conn.lock().unwrap();
         let mut sessions = Vec::new();
         {
             let mut stmt = conn.prepare(
@@ -1270,11 +1560,17 @@ impl Store {
                 ))
             })?;
             for r in rows {
-                sessions.push(r?);
+                let row = r?;
+                if let Some(pids) = project_ids {
+                    if !pids.contains(&row.1) {
+                        continue;
+                    }
+                }
+                sessions.push(row);
             }
         }
 
-        let mut commits_by_project: HashMap<String, Vec<(String, i64, BTreeSet<String>)>> =
+        let mut commits_by_project: HashMap<String, Vec<(i64, String, BTreeSet<String>)>> =
             HashMap::new();
         {
             let mut stmt = conn.prepare(
@@ -1290,6 +1586,11 @@ impl Store {
             })?;
             for row in rows {
                 let (pid, hash, committed_at, files_json) = row?;
+                if let Some(pids) = project_ids {
+                    if !pids.contains(&pid) {
+                        continue;
+                    }
+                }
                 if let Ok(dt) = DateTime::parse_from_rfc3339(&committed_at) {
                     let files: Vec<String> =
                         serde_json::from_str(&files_json).unwrap_or_default();
@@ -1298,49 +1599,73 @@ impl Store {
                     commits_by_project
                         .entry(pid)
                         .or_default()
-                        .push((hash, dt.timestamp(), set));
+                        .push((dt.timestamp(), hash, set));
                 }
             }
         }
 
-        let mut created = 0usize;
-        for (sid, pid, started_at, ended_at, files_json) in sessions {
-            let Some(project_commits) = commits_by_project.get(&pid) else {
-                continue;
-            };
-            let start_ts = DateTime::parse_from_rfc3339(&started_at)
-                .map(|d| d.timestamp())
-                .unwrap_or(0);
-            let end_ts = DateTime::parse_from_rfc3339(&ended_at)
-                .map(|d| d.timestamp())
-                .unwrap_or(start_ts);
-            if start_ts == 0 {
-                continue;
-            }
-            let s_files: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&files_json)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| path_leaf_name(&f))
-                .filter(|f| !f.is_empty())
-                .collect();
+        for list in commits_by_project.values_mut() {
+            list.sort_by_key(|(ts, _, _)| *ts);
+        }
 
-            for (hash, cts, c_files) in project_commits {
-                if *cts >= start_ts - 600 && *cts <= end_ts + 2700 {
+        let tx = conn.transaction()?;
+        if let Some(pids) = project_ids {
+            let mut del_stmt = tx.prepare("DELETE FROM session_commit_links WHERE project_id = ?1")?;
+            for pid in pids {
+                del_stmt.execute([pid])?;
+            }
+        } else {
+            tx.execute("DELETE FROM session_commit_links", [])?;
+        }
+
+        let mut created = 0usize;
+        {
+            let mut ins_stmt = tx.prepare(
+                "INSERT OR REPLACE INTO session_commit_links(session_id, project_id, commit_hash, confidence, reason)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (sid, pid, started_at, ended_at, files_json) in sessions {
+                let Some(project_commits) = commits_by_project.get(&pid) else {
+                    continue;
+                };
+                let start_ts = DateTime::parse_from_rfc3339(&started_at)
+                    .map(|d| d.timestamp())
+                    .unwrap_or(0);
+                let end_ts = DateTime::parse_from_rfc3339(&ended_at)
+                    .map(|d| d.timestamp())
+                    .unwrap_or(start_ts);
+                if start_ts == 0 {
+                    continue;
+                }
+                let win_start = start_ts - 600;
+                let win_end = end_ts + 2700;
+                let first_idx = project_commits.partition_point(|(cts, _, _)| *cts < win_start);
+                if first_idx >= project_commits.len() || project_commits[first_idx].0 > win_end {
+                    continue;
+                }
+                let s_files: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&files_json)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|f| path_leaf_name(&f))
+                    .filter(|f| !f.is_empty())
+                    .collect();
+
+                for (cts, hash, c_files) in &project_commits[first_idx..] {
+                    if *cts > win_end {
+                        break;
+                    }
                     let overlap = s_files.intersection(c_files).count();
                     let (conf, reason) = if overlap > 0 {
                         (0.92, format!("时间窗口 + 共同修改 {overlap} 个文件"))
                     } else {
                         (0.65, "同项目会话时间窗口匹配".to_string())
                     };
-                    conn.execute(
-                        "INSERT OR REPLACE INTO session_commit_links(session_id, project_id, commit_hash, confidence, reason)
-                         VALUES(?1, ?2, ?3, ?4, ?5)",
-                        params![sid, pid, hash, conf, reason],
-                    )?;
+                    ins_stmt.execute(params![sid, pid, hash, conf, reason])?;
                     created += 1;
                 }
             }
         }
+        tx.commit()?;
         Ok(created)
     }
 
@@ -2700,8 +3025,9 @@ fn is_non_project_root(norm_root: &str) -> bool {
     if norm_root.len() <= 3 {
         return true;
     }
-    let home_norm = normalize_path_key(&user_home_dir().to_string_lossy());
-    if !home_norm.is_empty() && norm_root == home_norm {
+    static HOME_NORM: OnceLock<String> = OnceLock::new();
+    let home_norm = HOME_NORM.get_or_init(|| normalize_path_key(&user_home_dir().to_string_lossy()));
+    if !home_norm.is_empty() && norm_root == home_norm.as_str() {
         return true;
     }
     let lower = norm_root.to_lowercase();
@@ -3058,6 +3384,111 @@ fn read_bindings_for_project(
         }
     }
     Ok((primary, aliases))
+}
+
+fn upsert_ai_session_on_conn(
+    conn: &Connection,
+    machine_id: &str,
+    default_dev: &str,
+    session: &AiSessionSummary,
+    searchable_body: &str,
+) -> Result<()> {
+    let origin_mid = if session.origin_machine_id.trim().is_empty() {
+        machine_id
+    } else {
+        session.origin_machine_id.trim()
+    };
+    let origin_mname = if session.origin_machine_name.trim().is_empty() {
+        default_dev
+    } else {
+        session.origin_machine_name.trim()
+    };
+
+    let started_at = canonical_utc(&session.started_at);
+    let ended_at = canonical_utc(&session.ended_at);
+    let norm_cwd = normalize_path_key(&session.cwd);
+    let day_key = day_key_from_iso(&ended_at);
+    let files_json = serde_json::to_string(&session.modified_files)?;
+    let artifacts_json = serde_json::to_string(&session.artifacts)?;
+
+    conn.execute(
+        "INSERT INTO ai_sessions(
+            id, source, external_id, project_id, parent_session_id,
+            title, summary, searchable_body, cwd, normalized_cwd,
+            git_branch, model, turn_count, token_input, token_cache_read,
+            token_cache_write, token_output,
+            modified_files_json, artifacts_json, started_at, ended_at, day_key, raw_file_path,
+            origin_machine_id, origin_machine_name, first_prompt
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
+         ON CONFLICT(source, external_id) DO UPDATE SET
+            project_id = COALESCE(excluded.project_id, ai_sessions.project_id),
+            parent_session_id = excluded.parent_session_id,
+            title = excluded.title,
+            summary = excluded.summary,
+            first_prompt = excluded.first_prompt,
+            searchable_body = excluded.searchable_body,
+            cwd = excluded.cwd,
+            normalized_cwd = excluded.normalized_cwd,
+            git_branch = COALESCE(excluded.git_branch, ai_sessions.git_branch),
+            model = COALESCE(excluded.model, ai_sessions.model),
+            turn_count = excluded.turn_count,
+            token_input = excluded.token_input,
+            token_cache_read = excluded.token_cache_read,
+            token_cache_write = excluded.token_cache_write,
+            token_output = excluded.token_output,
+            modified_files_json = excluded.modified_files_json,
+            artifacts_json = excluded.artifacts_json,
+            started_at = excluded.started_at,
+            ended_at = excluded.ended_at,
+            day_key = excluded.day_key,
+            raw_file_path = excluded.raw_file_path,
+            origin_machine_id = CASE WHEN trim(ai_sessions.origin_machine_id) = '' THEN excluded.origin_machine_id ELSE ai_sessions.origin_machine_id END,
+            origin_machine_name = CASE WHEN trim(ai_sessions.origin_machine_name) = '' OR ai_sessions.origin_machine_id = excluded.origin_machine_id THEN excluded.origin_machine_name ELSE ai_sessions.origin_machine_name END",
+        params![
+            session.id,
+            session.source,
+            session.external_id,
+            session.project_id,
+            session.parent_session_id,
+            session.title,
+            session.summary,
+            searchable_body,
+            session.cwd,
+            norm_cwd,
+            session.git_branch,
+            session.model,
+            session.turn_count,
+            session.token_input,
+            session.token_cache_read,
+            session.token_cache_write,
+            session.token_output,
+            files_json,
+            artifacts_json,
+            started_at,
+            ended_at,
+            day_key,
+            session.raw_file_path,
+            origin_mid,
+            origin_mname,
+            session.first_prompt,
+        ],
+    )?;
+
+    let (actual_rowid, actual_id): (i64, String) = conn.query_row(
+        "SELECT rowid, id FROM ai_sessions WHERE source = ?1 AND external_id = ?2",
+        params![session.source, session.external_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    conn.execute(
+        "DELETE FROM ai_session_fts WHERE rowid = ?1",
+        [actual_rowid],
+    )?;
+    conn.execute(
+        "INSERT INTO ai_session_fts(rowid, session_id, title, summary, body, cwd) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![actual_rowid, actual_id, session.title, session.summary, searchable_body, session.cwd],
+    )?;
+    Ok(())
 }
 
 fn read_git_status(conn: &Connection, project_id: &str) -> Result<Option<GitStatusSnapshot>> {
@@ -3973,6 +4404,184 @@ impl Store {
     pub fn cancel_scheduled_resume(&self, id: &str) -> Result<Option<ScheduledResumeJob>> {
         self.update_scheduled_resume_status(id, "cancelled", Some("已手动取消"), None)
     }
+
+    pub fn get_project_chronicle(
+        &self,
+        project_id: &str,
+        scope_keyword: Option<&str>,
+        from_date: Option<&str>,
+        to_date: Option<&str>,
+    ) -> Result<ProjectChronicle> {
+        let conn = self.conn.lock().unwrap();
+        let project = conn
+            .query_row(
+                "SELECT id, slug, name, description, group_name, lifecycle_status,
+                        github_repo, default_branch, is_private, stars,
+                        progress_mode, progress_value, pinned, created_at, updated_at
+                 FROM projects WHERE id = ?1",
+                [project_id],
+                |r| {
+                    Ok(ProjectRecord {
+                        id: r.get(0)?,
+                        slug: r.get(1)?,
+                        name: r.get(2)?,
+                        description: r.get(3)?,
+                        group_name: r.get(4)?,
+                        lifecycle_status: r.get(5)?,
+                        github_repo: r.get(6)?,
+                        default_branch: r.get(7)?,
+                        is_private: r.get::<_, i32>(8)? != 0,
+                        stars: r.get(9)?,
+                        progress_mode: r.get(10)?,
+                        progress_value: r.get(11)?,
+                        pinned: r.get::<_, i32>(12)? != 0,
+                        created_at: r.get(13)?,
+                        updated_at: r.get(14)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("未找到项目: {project_id}"))?;
+
+        let commits = read_project_commits(&conn, project_id, 5000)?;
+
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.source, s.external_id, s.project_id, p.name, s.parent_session_id,
+                    s.title, s.summary, s.cwd, s.git_branch, s.model, s.turn_count,
+                    s.token_input, s.token_cache_read, s.token_cache_write, s.token_output,
+                    s.modified_files_json, s.artifacts_json,
+                    s.started_at, s.ended_at, s.raw_file_path,
+                    s.origin_machine_id, s.origin_machine_name, s.dialogue_blob_key, s.first_prompt
+             FROM ai_sessions s
+             LEFT JOIN projects p ON p.id = s.project_id
+             WHERE s.project_id = ?1 AND s.parent_session_id IS NULL
+             ORDER BY s.started_at ASC",
+        )?;
+        let sessions: Vec<AiSessionSummary> = stmt
+            .query_map([project_id], map_session_row)?
+            .collect::<std::result::Result<_, _>>()?;
+
+        let mut link_stmt = conn.prepare(
+            "SELECT session_id, commit_hash
+             FROM session_commit_links
+             WHERE project_id = ?1",
+        )?;
+        let links: Vec<(String, String)> = link_stmt
+            .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+
+        let scope_str = scope_keyword.unwrap_or("").trim();
+        let draft = read_chronicle_draft(&conn, project_id, scope_str)?;
+
+        Ok(crate::chronicle::build_project_chronicle(
+            &project,
+            &commits,
+            &sessions,
+            &links,
+            scope_str,
+            from_date,
+            to_date,
+            draft,
+        ))
+    }
+
+    pub fn save_chronicle_draft(&self, input: SaveChronicleDraftInput) -> Result<ChronicleDraft> {
+        let conn = self.conn.lock().unwrap();
+        let scope = input.scope_keyword.trim().to_string();
+        let now = now_utc_iso();
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM chronicle_drafts WHERE project_id = ?1 AND scope_keyword = ?2",
+                params![&input.project_id, &scope],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let selected_json = serde_json::to_string(&input.selected_milestone_ids)?;
+        let overrides_json = serde_json::to_string(&input.overrides)?;
+
+        conn.execute(
+            "INSERT INTO chronicle_drafts (
+                id, project_id, scope_keyword, title, subtitle, summary,
+                cover_image_id, selected_milestone_ids_json, overrides_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(project_id, scope_keyword) DO UPDATE SET
+                title = excluded.title,
+                subtitle = excluded.subtitle,
+                summary = excluded.summary,
+                cover_image_id = excluded.cover_image_id,
+                selected_milestone_ids_json = excluded.selected_milestone_ids_json,
+                overrides_json = excluded.overrides_json,
+                updated_at = excluded.updated_at",
+            params![
+                &id,
+                &input.project_id,
+                &scope,
+                &input.title,
+                &input.subtitle,
+                &input.summary,
+                &input.cover_image_id,
+                &selected_json,
+                &overrides_json,
+                &now,
+            ],
+        )?;
+
+        Ok(ChronicleDraft {
+            id,
+            project_id: input.project_id,
+            scope_keyword: scope,
+            title: input.title,
+            subtitle: input.subtitle,
+            summary: input.summary,
+            cover_image_id: input.cover_image_id,
+            selected_milestone_ids: input.selected_milestone_ids,
+            overrides: input.overrides,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_chronicle_draft(&self, project_id: &str, scope_keyword: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM chronicle_drafts WHERE project_id = ?1 AND scope_keyword = ?2",
+            params![project_id, scope_keyword.trim()],
+        )?;
+        Ok(())
+    }
+}
+
+fn read_chronicle_draft(
+    conn: &Connection,
+    project_id: &str,
+    scope_keyword: &str,
+) -> Result<Option<ChronicleDraft>> {
+    let row = conn
+        .query_row(
+            "SELECT id, project_id, scope_keyword, title, subtitle, summary,
+                    cover_image_id, selected_milestone_ids_json, overrides_json, updated_at
+             FROM chronicle_drafts
+             WHERE project_id = ?1 AND scope_keyword = ?2",
+            params![project_id, scope_keyword.trim()],
+            |r| {
+                let selected_raw: String = r.get(7)?;
+                let overrides_raw: String = r.get(8)?;
+                Ok(ChronicleDraft {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    scope_keyword: r.get(2)?,
+                    title: r.get(3)?,
+                    subtitle: r.get(4)?,
+                    summary: r.get(5)?,
+                    cover_image_id: r.get(6)?,
+                    selected_milestone_ids: serde_json::from_str(&selected_raw).unwrap_or_default(),
+                    overrides: serde_json::from_str(&overrides_raw).unwrap_or_default(),
+                    updated_at: r.get(9)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
 }
 
 fn row_to_scheduled_resume(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledResumeJob> {
@@ -4260,6 +4869,203 @@ mod tests {
                 "src-tauri/src/store.rs".to_string(),
                 "src/App.tsx".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn builds_project_chronicle_with_scope_concurrency_and_draft_persistence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_dir(tmp.path().to_path_buf()).unwrap();
+        let proj = store
+            .upsert_project(UpsertProjectInput {
+                id: None,
+                name: "gkNextEngine".into(),
+                description: Some("Engine".into()),
+                group_name: Some("个人项目".into()),
+                lifecycle_status: Some("active".into()),
+                github_repo: Some("gameknife/gkNextEngine".into()),
+                local_path: Some(r"P:\github\gkNextEngine".into()),
+                alias_paths: None,
+                progress_mode: None,
+                progress_value: None,
+                pinned: None,
+            })
+            .unwrap();
+
+        let commits = vec![
+            GitCommitRecord {
+                project_id: proj.id.clone(),
+                hash: "aaa111".into(),
+                short_hash: "aaa111".into(),
+                author: "gk".into(),
+                committed_at: "2026-12-04T08:00:00.000Z".into(),
+                subject: "nextwandering: lock pure-C++ MVP design".into(),
+                additions: 3200,
+                deletions: 120,
+                files: vec!["src/NextWandering/main.cpp".into()],
+            },
+            GitCommitRecord {
+                project_id: proj.id.clone(),
+                hash: "bbb222".into(),
+                short_hash: "bbb222".into(),
+                author: "gk".into(),
+                committed_at: "2026-12-05T09:15:00.000Z".into(),
+                subject: "nextwandering: add snowfall and 8x8 driving".into(),
+                additions: 5400,
+                deletions: 410,
+                files: vec!["src/NextWandering/snow.cpp".into()],
+            },
+            GitCommitRecord {
+                project_id: proj.id.clone(),
+                hash: "ccc333".into(),
+                short_hash: "ccc333".into(),
+                author: "gk".into(),
+                committed_at: "2026-12-06T10:00:00.000Z".into(),
+                subject: "nextwandering: polish softmodern GI".into(),
+                additions: 1800,
+                deletions: 200,
+                files: vec!["src/NextWandering/render.cpp".into()],
+            },
+            GitCommitRecord {
+                project_id: proj.id.clone(),
+                hash: "ddd444".into(),
+                short_hash: "ddd444".into(),
+                author: "gk".into(),
+                committed_at: "2026-12-05T11:00:00.000Z".into(),
+                subject: "vulkan: unrelated core fix".into(),
+                additions: 90,
+                deletions: 10,
+                files: vec!["src/Vulkan/device.cpp".into()],
+            },
+        ];
+        store.save_git_commits(&commits).unwrap();
+
+        let make_sess = |id: &str, src: &str, title: &str, start: &str, end: &str, turns: i32| {
+            AiSessionSummary {
+                id: format!("{src}:{id}"),
+                source: src.into(),
+                external_id: id.into(),
+                project_id: Some(proj.id.clone()),
+                project_name: None,
+                parent_session_id: None,
+                child_count: 0,
+                title: title.into(),
+                summary: "done".into(),
+                first_prompt: title.into(),
+                cwd: r"P:\github\gkNextEngine".into(),
+                git_branch: Some("dev".into()),
+                model: None,
+                turn_count: turns,
+                token_input: 10000,
+                token_cache_read: 7000,
+                token_cache_write: 500,
+                token_output: 2000,
+                modified_files: vec!["src/NextWandering/main.cpp".into()],
+                artifacts: vec![],
+                started_at: start.into(),
+                ended_at: end.into(),
+                raw_file_path: "dummy.jsonl".into(),
+                linked_commits: vec![],
+                resume_command: None,
+                origin_machine_id: String::new(),
+                origin_machine_name: String::new(),
+                is_local: true,
+                has_cloud_dialogue: false,
+            }
+        };
+
+        // Overlapping Claude + Codex + Antigravity sessions on Dec 5 (tri-agent parallel day!)
+        store
+            .upsert_ai_session(
+                &make_sess(
+                    "s1",
+                    "claude",
+                    "NextWandering MVP 方案",
+                    "2026-12-04T07:00:00.000Z",
+                    "2026-12-04T08:10:00.000Z",
+                    5,
+                ),
+                "mvp",
+            )
+            .unwrap();
+        store
+            .upsert_ai_session(
+                &make_sess(
+                    "s2",
+                    "codex",
+                    "NextWandering 下雪与驾驶手感",
+                    "2026-12-05T08:30:00.000Z",
+                    "2026-12-05T09:30:00.000Z",
+                    6,
+                ),
+                "snow",
+            )
+            .unwrap();
+        store
+            .upsert_ai_session(
+                &make_sess(
+                    "s3",
+                    "antigravity",
+                    "NextWandering 镜头排查",
+                    "0001-01-01T00:00:00.000Z", // broken AGY start_at should fallback to ended_at
+                    "2026-12-05T09:10:00.000Z",
+                    3,
+                ),
+                "camera",
+            )
+            .unwrap();
+        store
+            .upsert_ai_session(
+                &make_sess(
+                    "s4",
+                    "claude",
+                    "NextWandering 渲染对标",
+                    "2026-12-05T09:00:00.000Z",
+                    "2026-12-05T09:20:00.000Z",
+                    4,
+                ),
+                "render",
+            )
+            .unwrap();
+
+        let _ = store.rebuild_session_commit_links().unwrap();
+
+        let ch = store
+            .get_project_chronicle(&proj.id, Some("NextWandering"), None, None)
+            .unwrap();
+        assert_eq!(ch.total_commits, 3);
+        assert_eq!(ch.total_sessions, 4);
+        assert_eq!(ch.total_span_days, 3);
+        assert_eq!(ch.parallel_days, 1);
+        assert_eq!(ch.tri_agent_days, 1);
+        assert_eq!(ch.peak_concurrency, 3);
+        assert!(ch
+            .suggested_scopes
+            .iter()
+            .any(|s| s.keyword.eq_ignore_ascii_case("NextWandering")));
+        assert!(!ch.milestones.is_empty());
+        assert!(ch.milestones.iter().any(|m| m.auto_selected));
+
+        let saved = store
+            .save_chronicle_draft(SaveChronicleDraftInput {
+                project_id: proj.id.clone(),
+                scope_keyword: "NextWandering".into(),
+                title: "从 0 到 1：NextWandering".into(),
+                subtitle: "三端 Agent 协同实录".into(),
+                summary: "这是一次惊艳的 vibe coding 旅程".into(),
+                cover_image_id: Some("cover.jpg".into()),
+                selected_milestone_ids: vec![ch.milestones[0].id.clone()],
+                overrides: HashMap::new(),
+            })
+            .unwrap();
+        assert_eq!(saved.title, "从 0 到 1：NextWandering");
+
+        let ch2 = store
+            .get_project_chronicle(&proj.id, Some("NextWandering"), None, None)
+            .unwrap();
+        assert_eq!(
+            ch2.draft.as_ref().map(|d| d.title.as_str()),
+            Some("从 0 到 1：NextWandering")
         );
     }
 }

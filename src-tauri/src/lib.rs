@@ -1,3 +1,4 @@
+mod chronicle;
 mod git_scanner;
 mod github;
 mod models;
@@ -53,8 +54,12 @@ fn upsert_project(
     store: State<'_, Arc<Store>>,
     input: UpsertProjectInput,
 ) -> Result<ProjectRecord, String> {
-    let proj = store.upsert_project(input).map_err(|e| e.to_string())?;
-    let _ = store.rebind_unmatched_sessions();
+    let (proj, changed) = store
+        .upsert_project_with_change(input)
+        .map_err(|e| e.to_string())?;
+    if changed {
+        let _ = store.rebind_sessions_with_projects(false);
+    }
     Ok(proj)
 }
 
@@ -80,10 +85,8 @@ async fn scan_workspace_and_sessions(
     let force = force_sessions.unwrap_or(false);
     async_runtime::spawn_blocking(move || {
         let settings = store.get_settings().map_err(|e| e.to_string())?;
-        let mut projects_discovered = 0i32;
-        let mut projects_updated = 0i32;
-        let mut commits_indexed = 0i32;
         let mut warnings = Vec::new();
+        let mut valid_roots = Vec::new();
 
         for root in &settings.scan_roots {
             let trimmed = root.trim();
@@ -95,39 +98,35 @@ async fn scan_workspace_and_sessions(
                 warnings.push(format!("扫描目录不存在: {trimmed}"));
                 continue;
             }
-            match git_scanner::scan_and_register_root(&store, p) {
-                Ok((d, u, c, w)) => {
-                    projects_discovered += d;
-                    projects_updated += u;
-                    commits_indexed += c;
-                    warnings.extend(w);
-                }
-                Err(e) => warnings.push(format!("扫描目录 {trimmed} 失败: {e}")),
-            }
+            valid_roots.push(p.to_path_buf());
         }
 
-        // Also refresh any manually bound projects outside scan_roots
-        if let Ok(list) = store.list_projects_with_paths() {
-            for (proj, primary, _) in list {
-                if let Some(lp) = primary {
-                    let p = Path::new(&lp);
-                    if p.join(".git").exists() {
-                        if let Ok(c) = git_scanner::refresh_single_repo_git(&store, &proj.id, p) {
-                            commits_indexed += c as i32;
-                        }
-                    }
-                }
-            }
-        }
+        let git_rep = git_scanner::scan_and_register_roots(&store, &valid_roots, true)
+            .map_err(|e| e.to_string())?;
+        let projects_discovered = git_rep.discovered;
+        let projects_updated = git_rep.updated;
+        let commits_indexed = git_rep.commits_indexed;
+        let mut changed_project_ids = git_rep.changed_git_project_ids;
+        warnings.extend(git_rep.warnings);
 
-        let (sessions_indexed, s_warns) =
-            sessions::index_all_ai_sessions(&store, &settings, force)
-                .map_err(|e| e.to_string())?;
-        warnings.extend(s_warns);
+        let sess_rep = sessions::index_all_ai_sessions_detailed(
+            &store,
+            &settings,
+            force,
+            git_rep.projects_changed,
+        )
+        .map_err(|e| e.to_string())?;
+        let sessions_indexed = sess_rep.sessions_indexed;
+        changed_project_ids.extend(sess_rep.touched_projects);
+        warnings.extend(sess_rep.warnings);
 
-        let links_created = store
-            .rebuild_session_commit_links()
-            .unwrap_or(0) as i32;
+        let links_created = if force {
+            store.rebuild_session_commit_links().unwrap_or(0) as i32
+        } else {
+            store
+                .rebuild_session_commit_links_for_projects(Some(&changed_project_ids))
+                .unwrap_or(0) as i32
+        };
 
         Ok(ScanReport {
             projects_discovered,
@@ -162,17 +161,27 @@ async fn scan_single_root(
             settings.scan_roots.push(root_path.trim().to_string());
             let _ = store.save_settings(&settings);
         }
-        let (d, u, c, mut warnings) =
-            git_scanner::scan_and_register_root(&store, p).map_err(|e| e.to_string())?;
-        let (s_cnt, s_warns) =
-            sessions::index_all_ai_sessions(&store, &settings, false).map_err(|e| e.to_string())?;
-        warnings.extend(s_warns);
-        let links = store.rebuild_session_commit_links().unwrap_or(0) as i32;
+        let git_rep = git_scanner::scan_and_register_roots(&store, &[p.to_path_buf()], false)
+            .map_err(|e| e.to_string())?;
+        let mut warnings = git_rep.warnings;
+        let mut changed_project_ids = git_rep.changed_git_project_ids;
+        let sess_rep = sessions::index_all_ai_sessions_detailed(
+            &store,
+            &settings,
+            false,
+            git_rep.projects_changed,
+        )
+        .map_err(|e| e.to_string())?;
+        changed_project_ids.extend(sess_rep.touched_projects);
+        warnings.extend(sess_rep.warnings);
+        let links = store
+            .rebuild_session_commit_links_for_projects(Some(&changed_project_ids))
+            .unwrap_or(0) as i32;
         Ok(ScanReport {
-            projects_discovered: d,
-            projects_updated: u,
-            commits_indexed: c,
-            sessions_indexed: s_cnt,
+            projects_discovered: git_rep.discovered,
+            projects_updated: git_rep.updated,
+            commits_indexed: git_rep.commits_indexed,
+            sessions_indexed: sess_rep.sessions_indexed,
             links_created: links,
             warnings,
         })
@@ -190,9 +199,14 @@ async fn refresh_project_git(
     async_runtime::spawn_blocking(move || {
         let list = store.list_projects_with_paths().map_err(|e| e.to_string())?;
         if let Some((_, Some(lp), _)) = list.into_iter().find(|(p, _, _)| p.id == project_id) {
-            git_scanner::refresh_single_repo_git(&store, &project_id, Path::new(&lp))
-                .map_err(|e| e.to_string())?;
-            let _ = store.rebuild_session_commit_links();
+            let commits_saved =
+                git_scanner::refresh_single_repo_git(&store, &project_id, Path::new(&lp))
+                    .map_err(|e| e.to_string())?;
+            if commits_saved > 0 {
+                let mut only = std::collections::BTreeSet::new();
+                only.insert(project_id.clone());
+                let _ = store.rebuild_session_commit_links_for_projects(Some(&only));
+            }
         }
         store
             .get_project_workspace(&project_id)
@@ -785,6 +799,111 @@ fn get_review_report(
 }
 
 #[tauri::command]
+fn get_project_chronicle(
+    store: State<'_, Arc<Store>>,
+    project_id: String,
+    scope_keyword: Option<String>,
+    from_date: Option<String>,
+    to_date: Option<String>,
+) -> Result<ProjectChronicle, String> {
+    store
+        .get_project_chronicle(
+            &project_id,
+            scope_keyword.as_deref(),
+            from_date.as_deref(),
+            to_date.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_chronicle_draft(
+    store: State<'_, Arc<Store>>,
+    input: SaveChronicleDraftInput,
+) -> Result<ChronicleDraft, String> {
+    store.save_chronicle_draft(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_chronicle_draft(
+    store: State<'_, Arc<Store>>,
+    project_id: String,
+    scope_keyword: String,
+) -> Result<(), String> {
+    store
+        .delete_chronicle_draft(&project_id, &scope_keyword)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_chronicle_image(
+    store: State<'_, Arc<Store>>,
+    data_url: String,
+) -> Result<String, String> {
+    use std::fs;
+    let (ext, b64) = if let Some(rest) = data_url.strip_prefix("data:image/jpeg;base64,") {
+        ("jpg", rest)
+    } else if let Some(rest) = data_url.strip_prefix("data:image/jpg;base64,") {
+        ("jpg", rest)
+    } else if let Some(rest) = data_url.strip_prefix("data:image/webp;base64,") {
+        ("webp", rest)
+    } else if let Some(rest) = data_url.strip_prefix("data:image/png;base64,") {
+        ("png", rest)
+    } else {
+        ("png", data_url.as_str())
+    };
+    let bytes = decode_base64(b64).map_err(|e| format!("解码配图失败: {e}"))?;
+    if bytes.is_empty() {
+        return Err("配图内容为空".into());
+    }
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("配图体积超过 16MB 上限".into());
+    }
+    let dir = store.root_dir().join(".private").join("chronicle_assets");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建配图目录失败: {e}"))?;
+    let image_id = format!("{}.{}", uuid::Uuid::new_v4(), ext);
+    let target = dir.join(&image_id);
+    fs::write(&target, bytes).map_err(|e| format!("保存配图失败: {e}"))?;
+    Ok(image_id)
+}
+
+#[tauri::command]
+fn load_chronicle_image(
+    store: State<'_, Arc<Store>>,
+    image_id: String,
+) -> Result<String, String> {
+    use std::fs;
+    let safe_id = image_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect::<String>();
+    if safe_id.is_empty() || safe_id != image_id || safe_id.contains("..") {
+        return Err("非法配图标识".into());
+    }
+    let path = store
+        .root_dir()
+        .join(".private")
+        .join("chronicle_assets")
+        .join(&safe_id);
+    let bytes = fs::read(&path).map_err(|e| format!("读取配图失败: {e}"))?;
+    let mime = if safe_id.ends_with(".jpg") || safe_id.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if safe_id.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/png"
+    };
+    Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+}
+
+#[tauri::command]
+fn open_share_folder(store: State<'_, Arc<Store>>) -> Result<(), String> {
+    let dir = store.root_dir().join("分享图片");
+    let _ = std::fs::create_dir_all(&dir);
+    git_scanner::open_in_editor(&dir, "explorer").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn save_poster_png(
     store: State<'_, Arc<Store>>,
     filename: String,
@@ -833,6 +952,30 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[tauri::command]
@@ -988,6 +1131,12 @@ pub fn run() {
             upsert_dev_note,
             delete_dev_note,
             get_review_report,
+            get_project_chronicle,
+            save_chronicle_draft,
+            delete_chronicle_draft,
+            save_chronicle_image,
+            load_chronicle_image,
+            open_share_folder,
             save_poster_png,
             get_settings,
             save_settings,

@@ -8,25 +8,310 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_SEARCHABLE_CHARS: usize = 16_000;
 const MAX_REPLAY_MESSAGES: usize = 500;
 const MAX_TOOL_DETAILS_PER_GROUP: usize = 120;
+const SESSION_DB_BATCH_SIZE: usize = 25;
+const SIG_SAMPLE_BYTES: usize = 4096;
+const FAST_SKIP_MIN_LINE_BYTES: usize = 2048;
+
+type CursorMap = HashMap<String, (i64, i64, Option<String>)>;
+
+pub struct SessionIndexReport {
+    pub sessions_indexed: i32,
+    pub touched_projects: BTreeSet<String>,
+    pub warnings: Vec<String>,
+}
+
+fn system_time_ms(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 fn file_mtime_and_size(path: &Path) -> Option<(i64, i64)> {
     let meta = fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let mtime = meta.modified().ok().map(system_time_ms).unwrap_or(0);
     Some((mtime, meta.len() as i64))
+}
+
+fn fast_file_signature(path: &Path, size: i64) -> Option<String> {
+    if size < 0 {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+    let mut buf = [0u8; SIG_SAMPLE_BYTES];
+    let head_len = (size as usize).min(SIG_SAMPLE_BYTES);
+    let mut read_head = 0usize;
+    while read_head < head_len {
+        let n = f.read(&mut buf[read_head..head_len]).ok()?;
+        if n == 0 {
+            break;
+        }
+        read_head += n;
+    }
+    hasher.update(&buf[..read_head]);
+
+    if (size as usize) > SIG_SAMPLE_BYTES {
+        let tail_start = (size as u64).saturating_sub(SIG_SAMPLE_BYTES as u64);
+        let tail_start = tail_start.max(read_head as u64);
+        if f.seek(SeekFrom::Start(tail_start)).is_ok() {
+            let mut tail_read = 0usize;
+            while tail_read < SIG_SAMPLE_BYTES {
+                let n = f.read(&mut buf[tail_read..]).ok()?;
+                if n == 0 {
+                    break;
+                }
+                tail_read += n;
+            }
+            hasher.update(&buf[..tail_read]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn floor_char_boundary_utf8(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut i = max_bytes;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary_utf8(s: &str, start_bytes: usize) -> usize {
+    if start_bytes >= s.len() {
+        return s.len();
+    }
+    let mut i = start_bytes;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn peek_json_str_field<'a>(slice: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = slice.as_bytes();
+    let key_bytes = key.as_bytes();
+    let mut i = 0usize;
+    while i + key_bytes.len() + 3 <= bytes.len() {
+        if bytes[i] == b'"'
+            && bytes[i + 1..].starts_with(key_bytes)
+            && bytes[i + 1 + key_bytes.len()] == b'"'
+        {
+            let mut j = i + 2 + key_bytes.len();
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let val_start = j + 1;
+                    let mut k = val_start;
+                    while k < bytes.len() {
+                        if bytes[k] == b'\\' {
+                            k += 2;
+                            continue;
+                        }
+                        if bytes[k] == b'"' {
+                            return slice.get(val_start..k);
+                        }
+                        k += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn update_ts_bounds(ts: &str, started_at: &mut Option<String>, ended_at: &mut Option<String>) {
+    if ts.is_empty() {
+        return;
+    }
+    if started_at.is_none() || started_at.as_deref().map(|s| ts < s).unwrap_or(false) {
+        *started_at = Some(ts.to_string());
+    }
+    if ended_at.is_none() || ended_at.as_deref().map(|e| ts > e).unwrap_or(false) {
+        *ended_at = Some(ts.to_string());
+    }
+}
+
+fn extract_claude_ts_near_edges(trimmed: &str) -> Option<&str> {
+    let tail_start = ceil_char_boundary_utf8(trimmed, trimmed.len().saturating_sub(512));
+    if let Some(ts) = peek_json_str_field(&trimmed[tail_start..], "timestamp") {
+        return Some(ts);
+    }
+    let head_end = floor_char_boundary_utf8(trimmed, 512);
+    peek_json_str_field(&trimmed[..head_end], "timestamp")
+}
+
+fn claude_should_skip_large_line(
+    trimmed: &str,
+    metadata_ready: bool,
+    started_at: &mut Option<String>,
+    ended_at: &mut Option<String>,
+) -> bool {
+    if !metadata_ready || trimmed.len() <= FAST_SKIP_MIN_LINE_BYTES {
+        return false;
+    }
+    for prefix in [
+        r#"{"type":"api-request-blob""#,
+        r#"{"type":"api-request-shape""#,
+        r#"{"type":"api-request""#,
+        r#"{"type":"data-flow-records""#,
+        r#"{"type":"file-history-snapshot""#,
+        r#"{"type":"progress""#,
+        r#"{"type": "api-request-blob""#,
+        r#"{"type": "api-request-shape""#,
+        r#"{"type": "api-request""#,
+        r#"{"type": "data-flow-records""#,
+        r#"{"type": "file-history-snapshot""#,
+        r#"{"type": "progress""#,
+    ] {
+        if trimmed.starts_with(prefix) {
+            if let Some(ts) = extract_claude_ts_near_edges(trimmed) {
+                update_ts_bounds(ts, started_at, ended_at);
+            }
+            return true;
+        }
+    }
+    let head_end = floor_char_boundary_utf8(trimmed, 512);
+    let head = &trimmed[..head_end];
+    if let Some(rec_type) = peek_json_str_field(head, "type") {
+        let msg_pos = head.find("\"message\"");
+        let type_pos = head.find("\"type\"");
+        let is_top_level_type = match (type_pos, msg_pos) {
+            (Some(tp), Some(mp)) => tp < mp,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if is_top_level_type && rec_type == "attachment" {
+            if let Some(ts) = extract_claude_ts_near_edges(trimmed) {
+                update_ts_bounds(ts, started_at, ended_at);
+            }
+            return true;
+        }
+        if is_top_level_type
+            && rec_type == "user"
+            && (head.contains(r#""content":["#) || head.contains(r#""content": ["#))
+            && (head.contains(r#""type":"tool_result""#)
+                || head.contains(r#""type": "tool_result""#))
+            && !trimmed.contains(r#""type":"text""#)
+            && !trimmed.contains(r#""type": "text""#)
+        {
+            if let Some(ts) = extract_claude_ts_near_edges(trimmed) {
+                update_ts_bounds(ts, started_at, ended_at);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn codex_should_skip_large_line(
+    trimmed: &str,
+    started_at: &mut Option<String>,
+    ended_at: &mut Option<String>,
+) -> bool {
+    if started_at.is_none() || trimmed.len() <= FAST_SKIP_MIN_LINE_BYTES {
+        return false;
+    }
+    let head_end = floor_char_boundary_utf8(trimmed, 320);
+    let head = &trimmed[..head_end];
+    let payload_pos = head.find("\"payload\"");
+    let before_payload = match payload_pos {
+        Some(mp) => &head[..mp],
+        None => head,
+    };
+    let Some(rec_type) = peek_json_str_field(before_payload, "type") else {
+        return false;
+    };
+    let should_skip = match rec_type {
+        "compacted" | "world_state" => true,
+        "response_item" => {
+            if let Some(mp) = payload_pos {
+                matches!(
+                    peek_json_str_field(&head[mp..], "type"),
+                    Some(
+                        "custom_tool_call_output"
+                            | "function_call_output"
+                            | "reasoning"
+                            | "additional_tools"
+                    )
+                )
+            } else {
+                false
+            }
+        }
+        "event_msg" => {
+            if let Some(mp) = payload_pos {
+                matches!(
+                    peek_json_str_field(&head[mp..], "type"),
+                    Some("item_completed")
+                )
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if should_skip {
+        if let Some(ts) = peek_json_str_field(before_payload, "timestamp") {
+            update_ts_bounds(ts, started_at, ended_at);
+        }
+        return true;
+    }
+    false
+}
+
+fn flush_session_batch(
+    store: &Store,
+    sessions_batch: &mut Vec<(AiSessionSummary, String)>,
+    cursors_batch: &mut Vec<(String, String, i64, i64, Option<String>)>,
+    cursors_cache: &mut CursorMap,
+    touched_projects: &mut BTreeSet<String>,
+) -> usize {
+    if sessions_batch.is_empty() && cursors_batch.is_empty() {
+        return 0;
+    }
+    let mut indexed = 0usize;
+    match store.upsert_ai_sessions_batch(sessions_batch, cursors_batch) {
+        Ok((n, projs)) => {
+            indexed = n;
+            touched_projects.extend(projs);
+            for (fp, _, mt, sz, sig) in cursors_batch.drain(..) {
+                cursors_cache.insert(fp, (mt, sz, sig));
+            }
+        }
+        Err(_) => {
+            cursors_batch.clear();
+        }
+    }
+    sessions_batch.clear();
+    indexed
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -191,74 +476,154 @@ fn push_searchable(buf: &mut String, text: &str) {
     }
 }
 
-pub fn index_all_ai_sessions(
+pub fn index_all_ai_sessions_detailed(
     store: &Store,
     settings: &AppSettings,
     force: bool,
-) -> Result<(i32, Vec<String>)> {
+    projects_changed: bool,
+) -> Result<SessionIndexReport> {
     if force {
         let _ = store.clear_scan_cursors();
     }
+    let mut cursors = if force {
+        HashMap::new()
+    } else {
+        store.load_scan_cursors().unwrap_or_default()
+    };
     let matcher = store.build_path_matcher()?;
     let mut total = 0i32;
+    let mut touched_projects = BTreeSet::new();
     let mut warnings = Vec::new();
 
     if !settings.claude_dir.trim().is_empty() {
-        match index_claude_dir(store, &matcher, Path::new(&settings.claude_dir)) {
+        match index_claude_dir_with_cache(
+            store,
+            &matcher,
+            Path::new(&settings.claude_dir),
+            &mut cursors,
+            &mut touched_projects,
+        ) {
             Ok(n) => total += n as i32,
             Err(e) => warnings.push(format!("Claude Code 索引提示: {e}")),
         }
     }
     if !settings.codex_dir.trim().is_empty() {
-        match index_codex_dir(store, &matcher, Path::new(&settings.codex_dir)) {
+        match index_codex_dir_with_cache(
+            store,
+            &matcher,
+            Path::new(&settings.codex_dir),
+            &mut cursors,
+            &mut touched_projects,
+        ) {
             Ok(n) => total += n as i32,
             Err(e) => warnings.push(format!("Codex 索引提示: {e}")),
         }
     }
     if !settings.antigravity_dir.trim().is_empty() {
-        match index_antigravity_dir(store, &matcher, Path::new(&settings.antigravity_dir)) {
+        match index_antigravity_dir_with_cache(
+            store,
+            &matcher,
+            Path::new(&settings.antigravity_dir),
+            &mut cursors,
+            &mut touched_projects,
+        ) {
             Ok(n) => total += n as i32,
             Err(e) => warnings.push(format!("Antigravity 索引提示: {e}")),
         }
     }
 
-    let _ = store.rebind_unmatched_sessions();
-    Ok((total, warnings))
+    if let Ok((_, rebound_projs)) = store.rebind_sessions_with_projects(!projects_changed) {
+        touched_projects.extend(rebound_projs);
+    }
+    Ok(SessionIndexReport {
+        sessions_indexed: total,
+        touched_projects,
+        warnings,
+    })
 }
 
 // ============================================================================
 // 1. Claude Code Adapter (~/.claude/projects/<encoded-path>/<sessionId>.jsonl)
 // ============================================================================
 
+#[cfg(test)]
 pub fn index_claude_dir(store: &Store, matcher: &PathMatcher, claude_dir: &Path) -> Result<usize> {
+    let mut cursors = store.load_scan_cursors().unwrap_or_default();
+    let mut touched = BTreeSet::new();
+    index_claude_dir_with_cache(store, matcher, claude_dir, &mut cursors, &mut touched)
+}
+
+fn index_claude_dir_with_cache(
+    store: &Store,
+    matcher: &PathMatcher,
+    claude_dir: &Path,
+    cursors: &mut CursorMap,
+    touched_projects: &mut BTreeSet<String>,
+) -> Result<usize> {
     let projects_dir = claude_dir.join("projects");
     if !projects_dir.is_dir() {
         return Ok(0);
     }
     let mut files = Vec::new();
-    collect_files_with_ext(&projects_dir, "jsonl", 3, &mut files);
+    collect_files_with_ext_meta(&projects_dir, "jsonl", 3, &mut files);
     let mut indexed = 0usize;
+    let mut sessions_batch = Vec::with_capacity(SESSION_DB_BATCH_SIZE);
+    let mut cursors_batch = Vec::with_capacity(SESSION_DB_BATCH_SIZE);
 
-    for path in files {
-        let Some((mtime, size)) = file_mtime_and_size(&path) else {
-            continue;
-        };
+    for (path, mtime, size) in files {
         if size == 0 {
             continue;
         }
         let path_str = path.to_string_lossy().to_string();
-        if let Ok(Some((old_mtime, old_size))) = store.get_scan_cursor(&path_str) {
-            if old_mtime == mtime && old_size == size {
+        let mut computed_sig: Option<String> = None;
+        if let Some((old_mtime, old_size, old_sig)) = cursors.get(&path_str) {
+            if *old_mtime == mtime && *old_size == size {
                 continue;
             }
-        }
-        if let Ok(Some((summary, searchable))) = parse_claude_session_file(&path, matcher) {
-            if store.upsert_ai_session(&summary, &searchable).is_ok() {
-                indexed += 1;
+            if *old_size == size {
+                if let Some(prev_sig) = old_sig.as_deref() {
+                    let sig = fast_file_signature(&path, size);
+                    if sig.as_deref() == Some(prev_sig) {
+                        cursors_batch.push((path_str, "claude".to_string(), mtime, size, sig));
+                        if cursors_batch.len() >= SESSION_DB_BATCH_SIZE {
+                            indexed += flush_session_batch(
+                                store,
+                                &mut sessions_batch,
+                                &mut cursors_batch,
+                                cursors,
+                                touched_projects,
+                            );
+                        }
+                        continue;
+                    }
+                    computed_sig = sig;
+                }
             }
         }
-        let _ = store.set_scan_cursor(&path_str, "claude", mtime, size);
+        let sig = computed_sig.or_else(|| fast_file_signature(&path, size));
+        if let Ok(Some((summary, searchable))) = parse_claude_session_file(&path, matcher) {
+            sessions_batch.push((summary, searchable));
+        }
+        cursors_batch.push((path_str, "claude".to_string(), mtime, size, sig));
+        if sessions_batch.len() >= SESSION_DB_BATCH_SIZE
+            || cursors_batch.len() >= SESSION_DB_BATCH_SIZE
+        {
+            indexed += flush_session_batch(
+                store,
+                &mut sessions_batch,
+                &mut cursors_batch,
+                cursors,
+                touched_projects,
+            );
+        }
     }
+    indexed += flush_session_batch(
+        store,
+        &mut sessions_batch,
+        &mut cursors_batch,
+        cursors,
+        touched_projects,
+    );
     Ok(indexed)
 }
 
@@ -280,7 +645,7 @@ fn parse_claude_session_file(
     matcher: &PathMatcher,
 ) -> Result<Option<(AiSessionSummary, String)>> {
     let file = File::open(path)?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     let fallback_id = path
         .file_stem()
@@ -313,9 +678,21 @@ fn parse_claude_session_file(
     let mut modified_files = BTreeSet::new();
     let mut searchable = String::new();
 
-    for line in reader.lines().map_while(Result::ok) {
-        let trimmed = line.trim();
+    let mut line_buf = String::with_capacity(16 * 1024);
+    loop {
+        line_buf.clear();
+        let Ok(bytes_read) = reader.read_line(&mut line_buf) else {
+            break;
+        };
+        if bytes_read == 0 {
+            break;
+        }
+        let trimmed = line_buf.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        let metadata_ready = started_at.is_some() && !cwd.is_empty() && session_id != fallback_id;
+        if claude_should_skip_large_line(trimmed, metadata_ready, &mut started_at, &mut ended_at) {
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
@@ -327,12 +704,7 @@ fn parse_claude_session_file(
             }
         }
         if let Some(ts) = obj.get("timestamp").and_then(Value::as_str) {
-            if started_at.is_none() || started_at.as_deref().map(|s| ts < s).unwrap_or(false) {
-                started_at = Some(ts.to_string());
-            }
-            if ended_at.is_none() || ended_at.as_deref().map(|e| ts > e).unwrap_or(false) {
-                ended_at = Some(ts.to_string());
-            }
+            update_ts_bounds(ts, &mut started_at, &mut ended_at);
         }
         if cwd.is_empty() {
             if let Some(c) = obj.get("cwd").and_then(Value::as_str) {
@@ -638,22 +1010,33 @@ fn is_zstd_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn collect_codex_session_files(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
-    walk_codex_files(dir, 0, max_depth, out);
+fn collect_codex_session_files_meta(dir: &Path, max_depth: usize, out: &mut Vec<(PathBuf, i64, i64)>) {
+    walk_codex_files_meta(dir, 0, max_depth, out);
 }
 
-fn walk_codex_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+fn walk_codex_files_meta(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(PathBuf, i64, i64)>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let p = entry.path();
-        if p.is_file() {
+        if ft.is_file() {
             if is_codex_session_file(&p) {
-                out.push(p);
+                if let Ok(meta) = entry.metadata() {
+                    let mtime = meta.modified().ok().map(system_time_ms).unwrap_or(0);
+                    out.push((p, mtime, meta.len() as i64));
+                }
             }
-        } else if p.is_dir() && depth < max_depth {
-            walk_codex_files(&p, depth + 1, max_depth, out);
+        } else if ft.is_dir() && depth < max_depth {
+            walk_codex_files_meta(&p, depth + 1, max_depth, out);
         }
     }
 }
@@ -684,38 +1067,87 @@ fn codex_fallback_session_id(path: &Path) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn index_codex_dir(store: &Store, matcher: &PathMatcher, codex_dir: &Path) -> Result<usize> {
+    let mut cursors = store.load_scan_cursors().unwrap_or_default();
+    let mut touched = BTreeSet::new();
+    index_codex_dir_with_cache(store, matcher, codex_dir, &mut cursors, &mut touched)
+}
+
+fn index_codex_dir_with_cache(
+    store: &Store,
+    matcher: &PathMatcher,
+    codex_dir: &Path,
+    cursors: &mut CursorMap,
+    touched_projects: &mut BTreeSet<String>,
+) -> Result<usize> {
     let mut files = Vec::new();
     for sub in ["archived_sessions", "sessions"] {
         let dir = codex_dir.join(sub);
         if dir.is_dir() {
-            collect_codex_session_files(&dir, 6, &mut files);
+            collect_codex_session_files_meta(&dir, 6, &mut files);
         }
     }
     // Process compressed archives first so an active uncompressed .jsonl wins on identical session_id.
-    files.sort_by_key(|p| (!is_zstd_path(p), p.clone()));
+    files.sort_by_key(|(p, _, _)| (!is_zstd_path(p), p.clone()));
     let mut indexed = 0usize;
+    let mut sessions_batch = Vec::with_capacity(SESSION_DB_BATCH_SIZE);
+    let mut cursors_batch = Vec::with_capacity(SESSION_DB_BATCH_SIZE);
 
-    for path in files {
-        let Some((mtime, size)) = file_mtime_and_size(&path) else {
-            continue;
-        };
+    for (path, mtime, size) in files {
         if size == 0 {
             continue;
         }
         let path_str = path.to_string_lossy().to_string();
-        if let Ok(Some((old_mtime, old_size))) = store.get_scan_cursor(&path_str) {
-            if old_mtime == mtime && old_size == size {
+        let mut computed_sig: Option<String> = None;
+        if let Some((old_mtime, old_size, old_sig)) = cursors.get(&path_str) {
+            if *old_mtime == mtime && *old_size == size {
                 continue;
             }
-        }
-        if let Ok(Some((summary, searchable))) = parse_codex_session_file(&path, matcher) {
-            if store.upsert_ai_session(&summary, &searchable).is_ok() {
-                indexed += 1;
+            if *old_size == size {
+                if let Some(prev_sig) = old_sig.as_deref() {
+                    let sig = fast_file_signature(&path, size);
+                    if sig.as_deref() == Some(prev_sig) {
+                        cursors_batch.push((path_str, "codex".to_string(), mtime, size, sig));
+                        if cursors_batch.len() >= SESSION_DB_BATCH_SIZE {
+                            indexed += flush_session_batch(
+                                store,
+                                &mut sessions_batch,
+                                &mut cursors_batch,
+                                cursors,
+                                touched_projects,
+                            );
+                        }
+                        continue;
+                    }
+                    computed_sig = sig;
+                }
             }
         }
-        let _ = store.set_scan_cursor(&path_str, "codex", mtime, size);
+        let sig = computed_sig.or_else(|| fast_file_signature(&path, size));
+        if let Ok(Some((summary, searchable))) = parse_codex_session_file(&path, matcher) {
+            sessions_batch.push((summary, searchable));
+        }
+        cursors_batch.push((path_str, "codex".to_string(), mtime, size, sig));
+        if sessions_batch.len() >= SESSION_DB_BATCH_SIZE
+            || cursors_batch.len() >= SESSION_DB_BATCH_SIZE
+        {
+            indexed += flush_session_batch(
+                store,
+                &mut sessions_batch,
+                &mut cursors_batch,
+                cursors,
+                touched_projects,
+            );
+        }
     }
+    indexed += flush_session_batch(
+        store,
+        &mut sessions_batch,
+        &mut cursors_batch,
+        cursors,
+        touched_projects,
+    );
     Ok(indexed)
 }
 
@@ -758,7 +1190,7 @@ fn parse_codex_session_file(
     path: &Path,
     matcher: &PathMatcher,
 ) -> Result<Option<(AiSessionSummary, String)>> {
-    let reader = open_codex_reader(path)?;
+    let mut reader = open_codex_reader(path)?;
 
     let fallback_id = codex_fallback_session_id(path);
     let mut session_id = fallback_id.clone();
@@ -787,21 +1219,27 @@ fn parse_codex_session_file(
     let mut modified_files = BTreeSet::new();
     let mut searchable = String::new();
 
-    for line in reader.lines().map_while(Result::ok) {
-        let trimmed = line.trim();
+    let mut line_buf = String::with_capacity(16 * 1024);
+    loop {
+        line_buf.clear();
+        let Ok(bytes_read) = reader.read_line(&mut line_buf) else {
+            break;
+        };
+        if bytes_read == 0 {
+            break;
+        }
+        let trimmed = line_buf.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if codex_should_skip_large_line(trimmed, &mut started_at, &mut ended_at) {
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
         if let Some(ts) = obj.get("timestamp").and_then(Value::as_str) {
-            if started_at.is_none() || started_at.as_deref().map(|s| ts < s).unwrap_or(false) {
-                started_at = Some(ts.to_string());
-            }
-            if ended_at.is_none() || ended_at.as_deref().map(|e| ts > e).unwrap_or(false) {
-                ended_at = Some(ts.to_string());
-            }
+            update_ts_bounds(ts, &mut started_at, &mut ended_at);
         }
         let rec_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let payload = obj.get("payload");
@@ -1085,10 +1523,23 @@ fn extract_patch_paths(text: &str, out: &mut BTreeSet<String>) {
 // 3. Antigravity Adapter (~/.gemini/antigravity/conversation_summaries.db + brain/ + conversations/)
 // ============================================================================
 
+#[cfg(test)]
 pub fn index_antigravity_dir(
     store: &Store,
     matcher: &PathMatcher,
     ag_dir: &Path,
+) -> Result<usize> {
+    let mut cursors = store.load_scan_cursors().unwrap_or_default();
+    let mut touched = BTreeSet::new();
+    index_antigravity_dir_with_cache(store, matcher, ag_dir, &mut cursors, &mut touched)
+}
+
+fn index_antigravity_dir_with_cache(
+    store: &Store,
+    matcher: &PathMatcher,
+    ag_dir: &Path,
+    cursors: &mut CursorMap,
+    touched_projects: &mut BTreeSet<String>,
 ) -> Result<usize> {
     let db_src = ag_dir.join("conversation_summaries.db");
     if !db_src.is_file() {
@@ -1135,6 +1586,8 @@ pub fn index_antigravity_dir(
     let brain_dir = ag_dir.join("brain");
     let convs_dir = ag_dir.join("conversations");
     let mut indexed = 0usize;
+    let mut sessions_batch = Vec::with_capacity(SESSION_DB_BATCH_SIZE);
+    let mut cursors_batch = Vec::with_capacity(SESSION_DB_BATCH_SIZE);
 
     for (conv_id, title, preview, step_count, last_mod, ws_uris, parent_id, nesting_depth) in rows {
         let conv_dir = brain_dir.join(&conv_id);
@@ -1145,7 +1598,8 @@ pub fn index_antigravity_dir(
 
         // Incremental skip based on transcript mtime + size (or DB last_modified_time + step_count)
         let cursor_key = format!("antigravity:{conv_id}");
-        let (mtime_key, size_key) = if transcript_path.is_file() {
+        let has_transcript = transcript_path.is_file();
+        let (mtime_key, size_key) = if has_transcript {
             file_mtime_and_size(&transcript_path).unwrap_or((0, step_count as i64))
         } else {
             (
@@ -1155,11 +1609,42 @@ pub fn index_antigravity_dir(
                 step_count as i64,
             )
         };
-        if let Ok(Some((old_m, old_s))) = store.get_scan_cursor(&cursor_key) {
-            if old_m == mtime_key && old_s == size_key {
+        let mut computed_sig: Option<String> = None;
+        if let Some((old_m, old_s, old_sig)) = cursors.get(&cursor_key) {
+            if *old_m == mtime_key && *old_s == size_key {
                 continue;
             }
+            if has_transcript && *old_s == size_key {
+                if let Some(prev_sig) = old_sig.as_deref() {
+                    let sig = fast_file_signature(&transcript_path, size_key);
+                    if sig.as_deref() == Some(prev_sig) {
+                        cursors_batch.push((
+                            cursor_key,
+                            "antigravity".to_string(),
+                            mtime_key,
+                            size_key,
+                            sig,
+                        ));
+                        if cursors_batch.len() >= SESSION_DB_BATCH_SIZE {
+                            indexed += flush_session_batch(
+                                store,
+                                &mut sessions_batch,
+                                &mut cursors_batch,
+                                cursors,
+                                touched_projects,
+                            );
+                        }
+                        continue;
+                    }
+                    computed_sig = sig;
+                }
+            }
         }
+        let sig = if has_transcript {
+            computed_sig.or_else(|| fast_file_signature(&transcript_path, size_key))
+        } else {
+            None
+        };
 
         let workspaces = parse_workspace_uris(&ws_uris);
         let cwd = workspaces.first().cloned().unwrap_or_default();
@@ -1172,7 +1657,7 @@ pub fn index_antigravity_dir(
         }
 
         let artifacts = discover_antigravity_artifacts(&conv_dir);
-        let mut scan = if transcript_path.is_file() {
+        let mut scan = if has_transcript {
             scan_antigravity_transcript(&transcript_path).unwrap_or_else(|_| {
                 AntigravityTranscriptScan {
                     turns: step_count.max(1),
@@ -1267,11 +1752,31 @@ pub fn index_antigravity_dir(
             has_cloud_dialogue: false,
         };
 
-        if store.upsert_ai_session(&rec, &scan.searchable).is_ok() {
-            indexed += 1;
-            let _ = store.set_scan_cursor(&cursor_key, "antigravity", mtime_key, size_key);
+        sessions_batch.push((rec, scan.searchable));
+        cursors_batch.push((
+            cursor_key,
+            "antigravity".to_string(),
+            mtime_key,
+            size_key,
+            sig,
+        ));
+        if sessions_batch.len() >= SESSION_DB_BATCH_SIZE {
+            indexed += flush_session_batch(
+                store,
+                &mut sessions_batch,
+                &mut cursors_batch,
+                cursors,
+                touched_projects,
+            );
         }
     }
+    indexed += flush_session_batch(
+        store,
+        &mut sessions_batch,
+        &mut cursors_batch,
+        cursors,
+        touched_projects,
+    );
 
     Ok(indexed)
 }
@@ -2288,22 +2793,39 @@ pub fn read_artifact_markdown(ag_dir: &Path, artifact_path: &Path) -> Result<Str
     Ok(truncate_chars(&content, 30_000))
 }
 
-fn collect_files_with_ext(dir: &Path, ext: &str, max_depth: usize, out: &mut Vec<PathBuf>) {
-    walk_ext(dir, ext, 0, max_depth, out);
+fn collect_files_with_ext_meta(
+    dir: &Path,
+    ext: &str,
+    max_depth: usize,
+    out: &mut Vec<(PathBuf, i64, i64)>,
+) {
+    walk_ext_meta(dir, ext, 0, max_depth, out);
 }
 
-fn walk_ext(dir: &Path, ext: &str, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+fn walk_ext_meta(
+    dir: &Path,
+    ext: &str,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(PathBuf, i64, i64)>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let p = entry.path();
-        if p.is_file() {
+        if ft.is_file() {
             if p.extension().and_then(|e| e.to_str()) == Some(ext) {
-                out.push(p);
+                if let Ok(meta) = entry.metadata() {
+                    let mtime = meta.modified().ok().map(system_time_ms).unwrap_or(0);
+                    out.push((p, mtime, meta.len() as i64));
+                }
             }
-        } else if p.is_dir() && depth < max_depth {
-            walk_ext(&p, ext, depth + 1, max_depth, out);
+        } else if ft.is_dir() && depth < max_depth {
+            walk_ext_meta(&p, ext, depth + 1, max_depth, out);
         }
     }
 }
@@ -2736,5 +3258,116 @@ mod tests {
             .unwrap();
         assert_eq!(s2.title, "归档会话测试");
         assert_eq!(load_session_messages(s2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fast_skip_large_lines_and_signature_heals_mtime_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_dir(tmp.path().join("app")).unwrap();
+        let proj = store
+            .upsert_project(UpsertProjectInput {
+                id: None,
+                name: "KeepFlow".to_string(),
+                description: None,
+                group_name: None,
+                lifecycle_status: Some("active".to_string()),
+                github_repo: Some("gameknife/KeepFlow".to_string()),
+                local_path: Some(r"P:\github\KeepFlow".to_string()),
+                alias_paths: None,
+                progress_mode: None,
+                progress_value: None,
+                pinned: None,
+            })
+            .unwrap();
+        let matcher = store.build_path_matcher().unwrap();
+
+        let big_pad = "x".repeat(4096);
+        let claude_root = tmp.path().join("claude");
+        let claude_proj = claude_root.join("projects").join("P--github-KeepFlow");
+        fs::create_dir_all(&claude_proj).unwrap();
+        let claude_file = claude_proj.join("sess-fast.jsonl");
+        let claude_data = format!(
+            concat!(
+                r#"{{"type":"user","sessionId":"sess-fast","cwd":"P:\\github\\KeepFlow","timestamp":"2026-12-03T01:00:00Z","message":{{"role":"user","content":"测试快速过滤"}}}}"#,
+                "\n",
+                r#"{{"type":"api-request-blob","sessionId":"sess-fast","blob":"{pad}","timestamp":"2026-12-03T01:00:30Z"}}"#,
+                "\n",
+                r#"{{"parentUuid":"u1","isSidechain":false,"type":"user","message":{{"role":"user","content":[{{"tool_use_id":"t1","type":"tool_result","content":"{pad}"}}]}},"timestamp":"2026-12-03T01:01:00Z"}}"#,
+                "\n",
+                r#"{{"type":"assistant","sessionId":"sess-fast","cwd":"P:\\github\\KeepFlow","timestamp":"2026-12-03T01:02:00Z","message":{{"id":"m1","model":"claude-sonnet-4","usage":{{"input_tokens":10,"output_tokens":20}},"content":[{{"type":"text","text":"过滤验证完成"}}]}}}}"#,
+                "\n",
+                r#"{{"parentUuid":"u2","isSidechain":false,"type":"user","message":{{"role":"user","content":[{{"tool_use_id":"t2","type":"tool_result","content":"{pad}"}}]}},"timestamp":"2026-12-03T01:05:00Z"}}"#,
+                "\n"
+            ),
+            pad = big_pad
+        );
+        fs::write(&claude_file, &claude_data).unwrap();
+
+        let codex_root = tmp.path().join("codex");
+        let codex_day = codex_root.join("sessions").join("2026").join("12").join("03");
+        fs::create_dir_all(&codex_day).unwrap();
+        let codex_file = codex_day.join("rollout-fast.jsonl");
+        let codex_data = format!(
+            concat!(
+                r#"{{"timestamp":"2026-12-03T02:00:00Z","ordinal":0,"type":"session_meta","payload":{{"session_id":"cx-fast","cwd":"P:\\github\\KeepFlow"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-12-03T02:00:01Z","ordinal":1,"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Codex 快速过滤"}}]}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-12-03T02:00:05Z","ordinal":2,"type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"c1","output":"{pad}"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-12-03T02:00:06Z","ordinal":3,"type":"event_msg","payload":{{"type":"item_completed","data":"{pad}"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-12-03T02:00:07Z","ordinal":4,"type":"response_item","payload":{{"type":"reasoning","summary":"{pad}"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-12-03T02:00:08Z","ordinal":5,"type":"compacted","payload":{{"message":"{pad}"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-12-03T02:01:00Z","ordinal":6,"type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"Codex 结论"}}]}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-12-03T02:03:00Z","ordinal":7,"type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"c2","output":"{pad}"}}}}"#,
+                "\n"
+            ),
+            pad = big_pad
+        );
+        fs::write(&codex_file, &codex_data).unwrap();
+
+        assert_eq!(index_claude_dir(&store, &matcher, &claude_root).unwrap(), 1);
+        assert_eq!(index_codex_dir(&store, &matcher, &codex_root).unwrap(), 1);
+
+        let all = store.search_sessions(None, None, Some(&proj.id), 20).unwrap();
+        let cl = all.iter().find(|s| s.external_id == "sess-fast").unwrap();
+        assert_eq!(cl.turn_count, 1);
+        assert_eq!(cl.summary, "过滤验证完成");
+        assert!(cl.ended_at.contains("01:05:00"));
+        assert_eq!(cl.token_input, 10);
+        assert_eq!(cl.token_output, 20);
+
+        let cx = all.iter().find(|s| s.external_id == "cx-fast").unwrap();
+        assert_eq!(cx.turn_count, 1);
+        assert_eq!(cx.summary, "Codex 结论");
+        assert!(cx.ended_at.contains("02:03:00"));
+
+        // Simulate pure mtime drift with identical bytes: cursor signature must skip re-parse and heal mtime
+        let f = fs::OpenOptions::new().write(true).open(&claude_file).unwrap();
+        f.set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(f);
+        let new_mt = file_mtime_and_size(&claude_file).unwrap().0;
+        assert_eq!(index_claude_dir(&store, &matcher, &claude_root).unwrap(), 0);
+        let healed_mt = store
+            .get_scan_cursor(&claude_file.to_string_lossy())
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(healed_mt, new_mt);
+
+        // Verify FTS search still finds both sessions
+        assert_eq!(
+            store.search_sessions(Some("过滤验证完成"), None, None, 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store.search_sessions(Some("Codex 结论"), None, None, 10).unwrap().len(),
+            1
+        );
     }
 }

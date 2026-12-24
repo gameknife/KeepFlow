@@ -833,9 +833,13 @@ pub fn apply_sync_payload_to_store(store: &Store, payload_bytes: &[u8]) -> Resul
                         existing_id,
                     ],
                 );
-                let _ = conn.execute("DELETE FROM ai_session_fts WHERE session_id = ?1", [&existing_id]);
                 let _ = conn.execute(
-                    "INSERT INTO ai_session_fts(session_id, title, summary, body, cwd) VALUES(?1,?2,?3,?4,'')",
+                    "DELETE FROM ai_session_fts WHERE rowid = (SELECT rowid FROM ai_sessions WHERE id = ?1)",
+                    [&existing_id],
+                );
+                let _ = conn.execute(
+                    "INSERT INTO ai_session_fts(rowid, session_id, title, summary, body, cwd)
+                     SELECT rowid, ?1, ?2, ?3, ?4, '' FROM ai_sessions WHERE id = ?1",
                     params![existing_id, s.title, s.summary, s.searchable_body],
                 );
             } else {
@@ -873,9 +877,13 @@ pub fn apply_sync_payload_to_store(store: &Store, payload_bytes: &[u8]) -> Resul
                         s.dialogue_content_hash,
                     ],
                 );
-                let _ = conn.execute("DELETE FROM ai_session_fts WHERE session_id = ?1", [&s.id]);
                 let _ = conn.execute(
-                    "INSERT INTO ai_session_fts(session_id, title, summary, body, cwd) VALUES(?1,?2,?3,?4,'')",
+                    "DELETE FROM ai_session_fts WHERE rowid = (SELECT rowid FROM ai_sessions WHERE id = ?1)",
+                    [&s.id],
+                );
+                let _ = conn.execute(
+                    "INSERT INTO ai_session_fts(rowid, session_id, title, summary, body, cwd)
+                     SELECT rowid, ?1, ?2, ?3, ?4, '' FROM ai_sessions WHERE id = ?1",
                     params![s.id, s.title, s.summary, s.searchable_body],
                 );
             }

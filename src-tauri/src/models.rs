@@ -607,3 +607,160 @@ pub struct UpsertNoteInput {
     pub content: String,
     pub tags: Vec<String>,
 }
+
+// ── Project Chronicle (演进叙事) ──
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChronicleScopeSuggestion {
+    pub keyword: String,
+    pub label: String,
+    pub commits: i32,
+    pub sessions: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChronicleDayPoint {
+    pub day_index: i32,
+    pub date: String,
+    pub commits: i32,
+    pub additions: i32,
+    pub deletions: i32,
+    pub cumulative_additions: i64,
+    pub cumulative_net_lines: i64,
+    pub claude_sessions: i32,
+    pub codex_sessions: i32,
+    pub antigravity_sessions: i32,
+    pub parallel_agent_count: i32,
+    pub turns: i32,
+    pub tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChronicleSwimlaneBlock {
+    pub session_id: String,
+    pub source: String,
+    pub title: String,
+    pub day_key: String,
+    pub day_index: i32,
+    pub started_at: String,
+    pub ended_at: String,
+    pub duration_minutes: i32,
+    pub turn_count: i32,
+    pub linked_commit_count: i32,
+    pub linked_additions: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChronicleMilestone {
+    pub id: String,
+    pub day_index: i32,
+    pub date: String,
+    pub timestamp: String,
+    pub kind: String,
+    pub phase_tag: String,
+    pub title: String,
+    pub prompt_excerpt: String,
+    pub sources: Vec<String>,
+    pub turn_count: i32,
+    pub tokens: i64,
+    pub commit_count: i32,
+    pub additions: i32,
+    pub deletions: i32,
+    pub commit_subjects: Vec<String>,
+    pub session_ids: Vec<String>,
+    pub impact_score: i64,
+    pub auto_selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChroniclePeakDay {
+    pub date: String,
+    pub day_index: i32,
+    pub commits: i32,
+    pub sessions: i32,
+    pub additions: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChronicleMilestoneOverride {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub phase_tag: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub prompt_excerpt: Option<String>,
+    #[serde(default)]
+    pub image_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChronicleDraft {
+    pub id: String,
+    pub project_id: String,
+    pub scope_keyword: String,
+    pub title: String,
+    pub subtitle: String,
+    pub summary: String,
+    pub cover_image_id: Option<String>,
+    pub selected_milestone_ids: Vec<String>,
+    pub overrides: std::collections::HashMap<String, ChronicleMilestoneOverride>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveChronicleDraftInput {
+    pub project_id: String,
+    pub scope_keyword: String,
+    pub title: String,
+    pub subtitle: String,
+    pub summary: String,
+    pub cover_image_id: Option<String>,
+    pub selected_milestone_ids: Vec<String>,
+    pub overrides: std::collections::HashMap<String, ChronicleMilestoneOverride>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectChronicle {
+    pub project_id: String,
+    pub project_name: String,
+    pub github_repo: Option<String>,
+    pub scope_keyword: String,
+    pub suggested_scopes: Vec<ChronicleScopeSuggestion>,
+    pub first_date: String,
+    pub last_date: String,
+    pub total_span_days: i32,
+    pub active_days: i32,
+    pub total_commits: i32,
+    pub total_additions: i64,
+    pub total_deletions: i64,
+    pub net_lines: i64,
+    pub total_sessions: i32,
+    pub total_turns: i32,
+    pub total_tokens: i64,
+    pub total_token_input: i64,
+    pub total_token_cache_read: i64,
+    pub total_token_cache_write: i64,
+    pub total_token_output: i64,
+    pub sessions_by_source: std::collections::HashMap<String, i32>,
+    pub turns_by_source: std::collections::HashMap<String, i32>,
+    pub parallel_days: i32,
+    pub tri_agent_days: i32,
+    pub peak_concurrency: i32,
+    pub linked_commit_count: i32,
+    pub peak_day: Option<ChroniclePeakDay>,
+    pub daily_series: Vec<ChronicleDayPoint>,
+    pub swimlane: Vec<ChronicleSwimlaneBlock>,
+    pub milestones: Vec<ChronicleMilestone>,
+    pub draft: Option<ChronicleDraft>,
+}

@@ -1,4 +1,4 @@
-export type FlowView = "overview" | "projects" | "sessions" | "collab" | "review";
+export type FlowView = "overview" | "projects" | "sessions" | "collab" | "chronicle" | "review";
 export type AiSource = "claude" | "codex" | "antigravity";
 
 export interface GitDirtyFile {
@@ -491,4 +491,138 @@ export interface UpsertNoteInput {
   title: string;
   content: string;
   tags: string[];
+}
+
+// ── Project Chronicle (演进叙事) ──
+
+export interface ChronicleScopeSuggestion {
+  keyword: string;
+  label: string;
+  commits: number;
+  sessions: number;
+}
+
+export interface ChronicleDayPoint {
+  dayIndex: number;
+  date: string;
+  commits: number;
+  additions: number;
+  deletions: number;
+  cumulativeAdditions: number;
+  cumulativeNetLines: number;
+  claudeSessions: number;
+  codexSessions: number;
+  antigravitySessions: number;
+  parallelAgentCount: number;
+  turns: number;
+  tokens: number;
+}
+
+export interface ChronicleSwimlaneBlock {
+  sessionId: string;
+  source: string;
+  title: string;
+  dayKey: string;
+  dayIndex: number;
+  startedAt: string;
+  endedAt: string;
+  durationMinutes: number;
+  turnCount: number;
+  linkedCommitCount: number;
+  linkedAdditions: number;
+}
+
+export interface ChronicleMilestone {
+  id: string;
+  dayIndex: number;
+  date: string;
+  timestamp: string;
+  kind: string;
+  phaseTag: string;
+  title: string;
+  promptExcerpt: string;
+  sources: string[];
+  turnCount: number;
+  tokens: number;
+  commitCount: number;
+  additions: number;
+  deletions: number;
+  commitSubjects: string[];
+  sessionIds: string[];
+  impactScore: number;
+  autoSelected: boolean;
+}
+
+export interface ChroniclePeakDay {
+  date: string;
+  dayIndex: number;
+  commits: number;
+  sessions: number;
+  additions: number;
+}
+
+export interface ChronicleMilestoneOverride {
+  title?: string | null;
+  phaseTag?: string | null;
+  note?: string | null;
+  promptExcerpt?: string | null;
+  imageId?: string | null;
+}
+
+export interface ChronicleDraft {
+  id: string;
+  projectId: string;
+  scopeKeyword: string;
+  title: string;
+  subtitle: string;
+  summary: string;
+  coverImageId: string | null;
+  selectedMilestoneIds: string[];
+  overrides: Record<string, ChronicleMilestoneOverride>;
+  updatedAt: string;
+}
+
+export interface SaveChronicleDraftInput {
+  projectId: string;
+  scopeKeyword: string;
+  title: string;
+  subtitle: string;
+  summary: string;
+  coverImageId: string | null;
+  selectedMilestoneIds: string[];
+  overrides: Record<string, ChronicleMilestoneOverride>;
+}
+
+export interface ProjectChronicle {
+  projectId: string;
+  projectName: string;
+  githubRepo: string | null;
+  scopeKeyword: string;
+  suggestedScopes: ChronicleScopeSuggestion[];
+  firstDate: string;
+  lastDate: string;
+  totalSpanDays: number;
+  activeDays: number;
+  totalCommits: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  netLines: number;
+  totalSessions: number;
+  totalTurns: number;
+  totalTokens: number;
+  totalTokenInput: number;
+  totalTokenCacheRead: number;
+  totalTokenCacheWrite: number;
+  totalTokenOutput: number;
+  sessionsBySource: Record<string, number>;
+  turnsBySource: Record<string, number>;
+  parallelDays: number;
+  triAgentDays: number;
+  peakConcurrency: number;
+  linkedCommitCount: number;
+  peakDay: ChroniclePeakDay | null;
+  dailySeries: ChronicleDayPoint[];
+  swimlane: ChronicleSwimlaneBlock[];
+  milestones: ChronicleMilestone[];
+  draft: ChronicleDraft | null;
 }

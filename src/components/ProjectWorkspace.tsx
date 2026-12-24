@@ -14,6 +14,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Route,
   Settings2,
   Terminal,
   Trash2,
@@ -115,6 +116,7 @@ interface Props {
   onOpenIssueDetail: (issue: GhIssueRecord) => void;
   onOpenPrDetail: (pr: GhPrRecord) => void;
   onOpenNoteEditor: (projectId: string, note?: DevNoteRecord) => void;
+  onOpenChronicle: (projectId: string) => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
 
@@ -132,6 +134,7 @@ export function ProjectWorkspace({
   onOpenIssueDetail,
   onOpenPrDetail,
   onOpenNoteEditor,
+  onOpenChronicle,
   onToast,
 }: Props) {
   const { card } = workspace;
@@ -478,6 +481,14 @@ export function ProjectWorkspace({
               </button>
             </div>
           )}
+          <button
+            type="button"
+            className="kf-btn is-sm"
+            title="查看该项目从 0 到 1 的多 Agent 演进手记与导出海报"
+            onClick={() => onOpenChronicle(project.id)}
+          >
+            <Route size={14} /> 演进手记
+          </button>
           <button
             type="button"
             className="kf-icon-btn is-boxed"

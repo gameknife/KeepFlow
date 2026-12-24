@@ -13,6 +13,7 @@ import type {
   AiToolCallDetail,
   AppSettings,
   ChecklistItem,
+  ChronicleDraft,
   CreateIssueInput,
   CreatePrInput,
   DashboardOverview,
@@ -25,9 +26,11 @@ import type {
   GhReleaseRecord,
   PrDraftSuggestion,
   ProjectCardView,
+  ProjectChronicle,
   ProjectRecord,
   ProjectWorkspaceDetail,
   ReviewReport,
+  SaveChronicleDraftInput,
   ScanReport,
   ScheduledResumeJob,
   ScheduleResumeInput,
@@ -154,6 +157,27 @@ export const flowApi = {
   deleteDevNote: (id: string): Promise<void> => invoke("delete_dev_note", { id }),
   getReviewReport: (rangeDays: number): Promise<ReviewReport> =>
     invoke("get_review_report", { rangeDays }),
+  getProjectChronicle: (params: {
+    projectId: string;
+    scopeKeyword?: string | null;
+    fromDate?: string | null;
+    toDate?: string | null;
+  }): Promise<ProjectChronicle> =>
+    invoke("get_project_chronicle", {
+      projectId: params.projectId,
+      scopeKeyword: params.scopeKeyword ?? null,
+      fromDate: params.fromDate ?? null,
+      toDate: params.toDate ?? null,
+    }),
+  saveChronicleDraft: (input: SaveChronicleDraftInput): Promise<ChronicleDraft> =>
+    invoke("save_chronicle_draft", { input }),
+  deleteChronicleDraft: (projectId: string, scopeKeyword: string): Promise<void> =>
+    invoke("delete_chronicle_draft", { projectId, scopeKeyword }),
+  saveChronicleImage: (dataUrl: string): Promise<string> =>
+    invoke("save_chronicle_image", { dataUrl }),
+  loadChronicleImage: (imageId: string): Promise<string> =>
+    invoke("load_chronicle_image", { imageId }),
+  openShareFolder: (): Promise<void> => invoke("open_share_folder"),
   savePosterPng: (filename: string, base64Png: string): Promise<string> =>
     invoke("save_poster_png", { filename, base64Png }),
   getSettings: (): Promise<AppSettings> => invoke("get_settings"),
