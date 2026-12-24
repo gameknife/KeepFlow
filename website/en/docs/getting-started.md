@@ -1,57 +1,62 @@
 ---
-title: Install, Updates & Build
-description: Download KeepFlow for Windows and macOS, understand signed in-place updates, or build from source
+title: Install and update
+description: Install KeepFlow on Windows or macOS, take the first steps, update, move to another computer or build from source.
 ---
 
-# Install, Updates & Build
+# Install and update
 
-## Prebuilt Downloads
+## Download
 
-Download the latest binaries from [GitHub Releases](https://github.com/gameknife/KeepFlow/releases):
+| System | File | What to do |
+| :--- | :--- | :--- |
+| Windows 10 / 11 (x64) | [KeepFlow-windows-x64.exe](https://github.com/gameknife/KeepFlow/releases/latest/download/KeepFlow-windows-x64.exe) | Put it in a writable folder and open it |
+| macOS 11+ (Apple silicon and Intel) | [KeepFlow-macos-universal.dmg](https://github.com/gameknife/KeepFlow/releases/latest/download/KeepFlow-macos-universal.dmg) | Open it and drag the app to Applications |
 
-- **Windows 10/11 (x64)**: Download `KeepFlow-windows-x64.exe` into any writable folder and run it directly — no installer required (uses the built-in Microsoft Edge WebView2 Runtime).
-- **macOS 11+ (Apple silicon & Intel)**: Download `KeepFlow-macos-universal.dmg` and drag `KeepFlow.app` into **Applications**.
+The Windows version uses the built-in WebView2, so there is no installer. Older versions and checksums are on [GitHub Releases](https://github.com/gameknife/KeepFlow/releases). The interface is in Chinese.
 
-> **First launch on macOS**: The app is not notarized by Apple yet. Right-click `KeepFlow.app` in Finder and choose **Open**. If macOS still reports it as damaged, run:
->
-> ```bash
-> xattr -cr /Applications/KeepFlow.app
-> ```
-
-## Signed In-Place Auto-Updates
-
-KeepFlow embeds the shared `keep-tauri-core` updater:
-
-- Checks `latest.json` on GitHub Releases automatically after launch, or manually via **Settings → About & Updates**;
-- Verifies every downloaded payload against the compiled-in Keep Suite `minisign` public key before touching any file on disk;
-- **Windows**: Writes the new binary beside the running `.exe` and swaps it atomically via rename (`.old` leftovers are cleaned up on the next start);
-- **macOS**: Unpacks the signed `.app.tar.gz` beside the running bundle and swaps it with two atomic renames, keeping all local data intact.
-
-## Building from Source
-
-### Prerequisites
-
-- Node.js 20+ and Rust stable toolchain
-- Sibling checkout of [keep-suite-kit](https://github.com/gameknife/keep-suite-kit):
+::: tip First launch on macOS
+The app is not notarised by Apple yet. Right-click KeepFlow in Finder and choose **Open**. If macOS still says it is damaged, run:
 
 ```bash
-git clone https://github.com/gameknife/keep-suite-kit.git ../keep-suite-kit
-cd ../keep-suite-kit && npm install && npm run build
+xattr -cr /Applications/KeepFlow.app
 ```
+:::
 
-### Local Development & Tests
+## First steps
+
+1. Open **设置 → 工作区与 AI 源** (Settings → Workspace and AI sources) and enter the folder where your code lives, such as `D:\code`.
+2. KeepFlow finds the Git repositories inside and reads sessions from Claude Code, Codex and Antigravity. The first index takes as long as you have history; after that only new entries are read.
+3. For pull requests and issues, add an access token under **设置 → GitHub 连接** (Settings → GitHub). See [Projects and session sources](./workspace-and-sources).
+
+## Updates
+
+The app looks for a new version when it starts. Choose **更新并重启** (Update and restart) and it replaces itself in place, leaving your data alone. Every download is checked against a signature and is not installed if it doesn’t match.
+
+## Where your data lives
+
+On Windows the data sits next to the program in `.private/`, with exported posters in `分享图片/`. `.private/github/` holds your GitHub token, so when sharing the app send `KeepFlow.exe` alone, without the folder.
+
+## Build from source
+
+You need Node.js 22, stable Rust and [keep-suite-kit](https://github.com/gameknife/keep-suite-kit) checked out next to the app.
 
 ```bash
-npm install
-npm run build
-npm run test:rust
+git clone https://github.com/gameknife/keep-suite-kit.git
+git clone https://github.com/gameknife/KeepFlow.git
+cd keep-suite-kit && npm install && npm run build
+cd ../KeepFlow && npm install
 npx tauri dev
 ```
 
-### Portable Windows Executable
+Before committing:
+
+```bash
+npm run build
+npm run test:rust  # Rust tests for log parsing, Git matching and sync merging
+```
+
+To package a single program, use PowerShell on Windows, or `./scripts/build-app.sh` on macOS and Linux:
 
 ```powershell
 .\scripts\build-app.ps1
 ```
-
-Outputs `KeepFlow.exe` at the repository root with embedded frontend assets (`custom-protocol`).

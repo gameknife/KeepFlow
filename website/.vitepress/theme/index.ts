@@ -1,11 +1,5 @@
-import DefaultTheme from 'vitepress/theme'
-import type { Theme } from 'vitepress'
-import HomePage from './components/HomePage.vue'
-import './custom.css'
+import { createSuiteTheme } from '@keep-suite/site/theme'
+import { en } from '../../content/en'
+import { zh } from '../../content/zh'
 
-export default {
-  extends: DefaultTheme,
-  enhanceApp({ app }) {
-    app.component('HomePage', HomePage)
-  }
-} satisfies Theme
+export default createSuiteTheme({ zh, en })

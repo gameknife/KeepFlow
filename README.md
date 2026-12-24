@@ -1,73 +1,98 @@
-# 知脉 · KeepFlow
+# 知脉 KeepFlow
 
-面向 AI 结对开发时代的本地优先研发中枢与开发手记原生桌面应用，隶属于 **知系 · Keep Suite** 产品家族，共享 [keep-suite-kit](https://github.com/gameknife/keep-suite-kit) 视觉规范、品牌固化资产、无边框悬浮窗口壳层、签名原位自动更新器与端到端加密 COS 同步引擎。
+**通代码之脉，续思维之流。**
 
-- **产品官网与文档**：[https://gameknife.github.io/KeepFlow/](https://gameknife.github.io/KeepFlow/)
-- **下载最新安装包**：[GitHub Releases](https://github.com/gameknife/KeepFlow/releases)（Windows 单文件免安装 `.exe` / macOS 通用 `.dmg`）
+写给和 AI 一起写代码的人。好几个仓库、三个 AI 工具、一堆聊到一半的会话，知脉把它们接成一条时间线：上次停在哪、当时怎么想的、下一步做什么，打开就知道。
 
-## 界面预览（纸本浅色 · 晨曦暖金）
+[官网](https://gameknife.github.io/KeepFlow/) · [下载](https://github.com/gameknife/KeepFlow/releases/latest) · [更新日志](CHANGELOG.md) · [我的故事](https://gameknife.github.io/KeepFlow/story)
 
-![知脉 KeepFlow 桌面端浅色界面](docs/screenshots/keepflow-desktop-light.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="website/public/screenshots/today-dark.webp">
+  <img src="website/public/screenshots/today-light.webp" alt="知脉的今日页面">
+</picture>
 
-> 以上预览使用脱敏示例数据，默认采用 **晨曦暖金 (`warm`)** 纸本浅色，支持在浅色 / 暖夜深色与 4 套知系共享色板间自由切换。
+<sub>截图均为演示数据。</sub>
 
-## 产品规格
+## 能做什么
 
-| 属性 | 说明 |
+- **接上昨天的自己**：项目页第一句话就是「上次停在哪」，一键回到终端续聊，或把上下文复制给另一个 AI。
+- **三家会话一起搜**：只读索引 Claude Code、Codex 与 Antigravity，完整回放，并自动对应当时的提交。
+- **额度用完自动继续**：识别三家工具的限额提示与恢复时间，到点替你把「继续」发过去。
+- **演进手记**：把一个项目从第一行提交到今天的过程整理成图文，导出 Markdown、长图、竖卡或横版封面。
+- **跨仓库协作**：所有仓库的 PR、Issue 与版本收进一个收件箱，看改动、查检查、合并都在这里。
+- **复盘与海报**：年度热力图、按项目的投入分布、Markdown 周报与纸本海报。
+
+## 下载
+
+| 系统 | 文件 |
 | :--- | :--- |
-| **产品名** | 知脉 · `KeepFlow`（`通代码之脉 · 续思维之流`） |
-| **Bundle ID** | `com.gameknife.keepflow` |
-| **技术栈** | Tauri 2 + React 19 + TypeScript 5.8 + Vite 7 + Rust + SQLite (FTS5) |
-| **默认主题** | 晨曦暖金（`warm`），支持 玉瓷浅色 / 曜石深色 × 4 套共享色板切换 |
-| **目标平台** | Windows / macOS / Linux 纯桌面单文件便携 App |
-| **核心存储** | `.private/app/keepflow.sqlite`（SQLite + FTS5 全文索引） |
-| **凭据隔离** | `.private/github/token.json`（严格本机留存，永不纳入 COS 同步） |
-| **COS 同步通道** | `keepflow-sync/{workspace_id}` · 分享码前缀 `kflsync1_` · 快照 `.kflsnap` |
-| **自动更新** | `keep-tauri-core` 内置 minisign 签名校验与原位原子替换（支持 Windows `.exe` / macOS `.app`） |
+| Windows 10 / 11（x64） | [KeepFlow-windows-x64.exe](https://github.com/gameknife/KeepFlow/releases/latest/download/KeepFlow-windows-x64.exe)，单文件，双击打开 |
+| macOS 11+（Apple 芯片与 Intel） | [KeepFlow-macos-universal.dmg](https://github.com/gameknife/KeepFlow/releases/latest/download/KeepFlow-macos-universal.dmg)，拖进「应用程序」 |
 
-## 核心能力
+macOS 版还没有经过 Apple 公证，第一次打开请在「访达」里右键点按，再选「打开」。之后有新版本时，应用会校验签名并原地更新。详见 [安装与更新](https://gameknife.github.io/KeepFlow/docs/getting-started)。
 
-- **全项目归集与本地 Git 实时脉搏**：一键扫描本地开发目录自动匹配 GitHub `owner/repo`；实时感知当前分支、未提交改动、领先/落后提交、Stash 与近一年提交热力图；支持一键打开终端、IDE、目录与 `git pull`。
-- **三端 AI 会话聚合与秒级检索（Claude Code / Codex / Antigravity）**：
-  - 严格只读增量索引 `~/.claude/projects/`、`~/.codex/sessions/` 与 `~/.gemini/antigravity/conversation_summaries.db`（无锁副本安全读取）及 `transcript.jsonl`；
-  - 支持跨盘符历史别名路径归属、Antigravity 子代理折叠与 Markdown 产物预览、SQLite FTS5 全文秒搜、对话完整回放、以及「会话 ↔ Git Commit」自动软关联；
-  - 项目页内置 **「上次停在哪」上下文续接卡**，一键复制项目简报给 AI 或在终端中 `claude --resume` / `codex resume` 续接现场。
-- **GitHub 工程协作闭环**：基于 ETag 条件缓存的离线友好同步；支持跨仓收件箱集中查看/新建/评论/关闭 Issue，审阅 PR 变更 Diff 与 CI Checks、一键 Squash/Merge/Rebase，以及基于本地分支提交与关联 AI 会话自动草拟 PR 描述。
-- **全局盘点、研发手记与纸本分享海报**：双轨年度热力图（综合 / Git 提交 / AI 会话 / 关闭协作，点击日期下钻）、项目投入分布、灵感手记一键转 GitHub Issue、Markdown 周报导出、一键隐私脱敏、以及纸本浅色 / 暖夜深色 `1080 × 1440` PNG 手记海报导出至 `分享图片/`。
-- **签名原位自动更新与多机 COS 加密同步**：启动后自动检测 GitHub Releases 新版本（也可在「设置 → 关于与更新」手动检查），校验 `minisign` 签名后原位替换重启；支持通过腾讯云 COS 端到端加密同步项目状态、手记与压缩加密的人/AI 对话正文。
+## 隐私
 
-## 下载与自动更新
+- 会话日志和数据库都以只读方式打开，不加锁、不改写
+- GitHub 令牌只存在本机的 `.private/github/`，从不参与同步
+- 多设备同步是可选的，数据先在本机加密，再放进你自己的腾讯云 COS
 
-- **Windows 10/11 (x64)**：从 [Releases](https://github.com/gameknife/KeepFlow/releases/latest) 下载 `KeepFlow-windows-x64.exe`，放入任意可写目录双击即用。
-- **macOS 11+ (Apple Silicon & Intel)**：下载 `KeepFlow-macos-universal.dmg`，拖入「应用程序」后在 Finder 中右键 →「打开」（若提示已损坏可执行 `xattr -cr /Applications/KeepFlow.app`）。
-- 推送 `v*` 标签或手动触发 `Release Desktop` 工作流会自动构建双端安装包、生成签名与 `latest.json` 并发布 GitHub Release。
+技术细节见 [同步与隐私](https://gameknife.github.io/KeepFlow/docs/sync-and-privacy)。
 
-## 构建与校验
+## 从源码构建
 
-```powershell
-# 准备同级共享套件 keep-suite-kit
-# git clone https://github.com/gameknife/keep-suite-kit.git ../keep-suite-kit
-# cd ../keep-suite-kit && npm install && npm run build
+需要 Node.js 22、Rust stable，以及放在同一级目录的 [keep-suite-kit](https://github.com/gameknife/keep-suite-kit)。
 
-# 前端构建检查
-npm run build
-
-# Rust 单元测试（含 SQLite FTS5、三端 AI 样本解析、GitHub URL 解析与 COS 合并）
-npm run test:rust
-
-# 启动桌面开发模式
+```bash
+git clone https://github.com/gameknife/keep-suite-kit.git
+git clone https://github.com/gameknife/KeepFlow.git
+cd keep-suite-kit && npm install && npm run build
+cd ../KeepFlow && npm install
 npx tauri dev
-
-# 构建 Windows 单文件便携版 KeepFlow.exe
-.\scripts\build-app.ps1
 ```
 
-## 知系 · Keep Suite 产品家族
+检查与打包：
 
-| 产品 | 定位 | 默认色板 | 平台 | 官网 / 仓库 |
-| :--- | :--- | :--- | :--- | :--- |
-| **知脉 · KeepFlow** | AI 结对研发中枢（Git / GitHub / 三端会话盘点） | 晨曦暖金 (`warm`) | 纯桌面 App | [官网](https://gameknife.github.io/KeepFlow/) · [gameknife/KeepFlow](https://github.com/gameknife/KeepFlow) |
-| **知序 · KeepDesk** | 一屏个人工作台（项目 / 服务 / 行情 / 资讯） | 极光蓝调 (`cobalt`) | 纯桌面 App | [官网](https://gameknife.github.io/KeepDesk/) · [gameknife/KeepDesk](https://github.com/gameknife/KeepDesk) |
-| **知衡 · KeepWise** | 个人资产与财富管理 | 翡翠私行 (`emerald`) | 桌面 + Android | [官网](https://gameknife.github.io/KeepWise/) · [gameknife/KeepWise](https://github.com/gameknife/KeepWise) |
-| **知律 · KeepPace** | 个人健康手记（Fitbit / Google Health） | 森系苔绿 (`sage`) | 桌面 + Android | [官网](https://gameknife.github.io/KeepPace/) · [gameknife/KeepPace](https://github.com/gameknife/KeepPace) |
-| **Keep Suite Kit** | 共享品牌资产、Design Tokens、UI 与 COS 同步引擎 | 4 套共享色板 | 跨工程共享 | [gameknife/keep-suite-kit](https://github.com/gameknife/keep-suite-kit) |
+```bash
+npm run build
+npm run test:rust
+./scripts/build-app.sh          # Windows 用 .\scripts\build-app.ps1
+```
+
+### 目录结构
+
+```text
+src/                前端：React 19、TypeScript、Vite
+src-tauri/          本机部分：Rust、Tauri 2、SQLite
+scripts/            打包与检查脚本
+website/            官网内容
+CHANGELOG.md        更新日志，也是发布说明的来源
+```
+
+
+### 规格
+
+| 项目 | 说明 |
+| :--- | :--- |
+| 本地存储 | `.private/app/keepflow.sqlite`（SQLite，FTS5 全文索引） |
+| 应用标识 | `com.gameknife.keepflow` |
+| 同步通道 | `keepflow-sync/{workspace_id}`，分享码 `kflsync1_`，快照 `.kflsnap` |
+| 默认色板 | `warm` |
+
+### 发布
+
+1. 同步 `package.json`、`src-tauri/Cargo.toml` 与 `src-tauri/tauri.conf.json` 的版本号，在 `CHANGELOG.md` 顶部写好这一版。
+2. 推送同名标签，例如 `v1.2.3`。GitHub Actions 会构建、签名并发布，说明取自更新日志。
+
+官网在推送到 `main` 后自动更新。
+
+## 知系 Keep Suite
+
+四个应用各管一件事，共用同一套界面、更新机制和加密同步，都建立在 [keep-suite-kit](https://github.com/gameknife/keep-suite-kit) 上。
+
+| 应用 | 管什么 | 去哪看 |
+| :--- | :--- | :--- |
+| **知脉 KeepFlow** | 本地代码、三家 AI 会话与 GitHub 协作 | [官网](https://gameknife.github.io/KeepFlow/) · [源码](https://github.com/gameknife/KeepFlow) |
+| **知衡 KeepWise** | 净资产、投资收益、收支与财务自由度 | [官网](https://gameknife.github.io/KeepWise/) · [源码](https://github.com/gameknife/KeepWise) |
+| **知律 KeepPace** | 手环里的步数、睡眠与路线 | [官网](https://gameknife.github.io/KeepPace/) · [源码](https://github.com/gameknife/KeepPace) |
+| **知序 KeepDesk** | 待办、材料、常用网站与行情 | [官网](https://gameknife.github.io/KeepDesk/) · [源码](https://github.com/gameknife/KeepDesk) |

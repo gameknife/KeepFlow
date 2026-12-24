@@ -1,0 +1,117 @@
+import type { SiteContent } from '@keep-suite/site/theme'
+
+export const en: SiteContent = {
+  hero: {
+    title: 'Pick up where you left off.',
+    tagline: 'For people who write code with AI',
+    lead: 'Several repositories, three AI assistants and a pile of half-finished conversations. KeepFlow joins them into one timeline, so you can see where you stopped, what you were thinking and what comes next.',
+    release: 'Chronicle: tell how a project grew from zero to one',
+    shot: 'today',
+    alt: 'KeepFlow Today page with work to resume, recent commits and AI sessions, and open items',
+  },
+  facts: [
+    { value: '3', label: 'AI assistants in one place: Claude Code, Codex and Antigravity' },
+    { value: '1', label: 'timeline, with sessions matched to the commits they produced' },
+    { value: 'Read-only', label: 'access to your session logs, always' },
+    { value: '0', label: 'accounts to create; the index stays on your computer' },
+  ],
+  shift: {
+    title: 'Code gets written faster. Context gets lost faster, too.',
+    rows: [
+      { before: 'The morning starts with ten minutes of working out where last night ended', after: 'The first screen says where you stopped and takes you back to that session' },
+      { before: 'You remember discussing it, but not in which tool', after: 'Search all three at once and read the whole conversation' },
+      { before: 'A task hits the usage limit halfway, so you watch the clock until it resets', after: 'Set a time, and work continues by itself once the limit lifts' },
+      { before: 'The project is done and you’d like to write about it, but the trail is cold', after: 'Prompts, commits and screenshots line up, ready to export as one long picture' },
+    ],
+  },
+  features: {
+    title: 'Keep the thread, keep going',
+    lead: 'Nothing about how you code has to change. KeepFlow reads your local repositories and session logs, and ties the loose ends together.',
+    items: [
+      {
+        id: 'project',
+        eyebrow: 'Projects',
+        title: 'Where you left off, in one sentence',
+        text: 'What the last session was about, which commits came out of it, what is still uncommitted and which to-dos remain, all at the top of the project page. Go straight back to the terminal, or copy the context to another assistant.',
+        points: ['Branch, uncommitted changes, ahead and behind at a glance', 'Open the terminal, editor or folder in one click', 'To-dos and notes stay with the project'],
+        shot: 'project',
+        alt: 'Project page with the “where you left off” card and a timeline of sessions and commits',
+      },
+      {
+        id: 'resume',
+        eyebrow: 'Sessions',
+        title: 'Out of quota? Let it carry on later',
+        text: 'KeepFlow recognises the limit notices of all three tools and reads when they reset. Choose a time and a message, and it sends “continue” for you once the limit lifts.',
+        points: ['One search and full replay across three assistants', 'See the files each session changed and the commits it led to', 'Resumes in the desktop app or the command line'],
+        shot: 'resume',
+        alt: 'A session that hit its usage limit, with the expected reset time and a scheduled resume',
+      },
+      {
+        id: 'chronicle',
+        eyebrow: 'Chronicle',
+        title: 'How a project grew is worth telling',
+        text: 'From the first commit to now, the key moments are laid out by day with the prompts behind them and the size of the change. Pick the steps you want to tell, retitle them, add screenshots, and the story is ready.',
+        points: ['Milestones are suggested; you decide what stays', 'Add a picture and a note to any step', 'Copy as Markdown, or export a long poster, a card or a wide cover'],
+        shot: 'chronicle',
+        alt: 'Chronicle milestones with dates, titles, prompts and commits',
+      },
+      {
+        id: 'collab',
+        eyebrow: 'Collaboration',
+        title: 'Pull requests from ten repos, without ten tabs',
+        text: 'Pull requests, issues and releases from every repository share one inbox. Read the changes, check the build and merge. Descriptions can start from a draft based on your commits and sessions.',
+        points: ['A cross-repository inbox that still opens offline', 'Built-in diffs and CI status', 'Turn a note or session into an issue'],
+        shot: 'collab',
+        alt: 'Collaboration inbox listing pull requests and issues from several repositories',
+      },
+      {
+        id: 'review',
+        eyebrow: 'Review',
+        title: 'Where did this year’s energy go?',
+        text: 'Commits, sessions and collaboration share one annual heatmap, and any day opens to show what you were working on. Copy a weekly report, or export a poster.',
+        points: ['Effort by project', 'Decisions, ideas and notes kept in order', 'Markdown reports and paper-like posters'],
+        shot: 'review',
+        alt: 'Review page with an annual heatmap, effort by project and notes',
+      },
+    ],
+    more: [
+      { icon: 'search', title: 'Search every conversation', text: 'Press Ctrl K and type the few words you remember. History from all three tools comes up.' },
+      { icon: 'device', title: 'Carry on from another computer', text: 'Read earlier conversations on a second machine; raw tool logs stay where they are.' },
+      { icon: 'eyeOff', title: 'Hide project names', text: 'One click before sharing your screen or exporting a poster masks repositories, paths and titles.' },
+      { icon: 'spark', title: 'See what it used', text: 'Input, output and cache hits for every session.' },
+      { icon: 'file', title: 'Jot it down', text: 'Decisions and ideas go straight to the project they belong to.' },
+      { icon: 'download', title: 'Updates itself', text: 'It checks the signature and replaces itself in place.' },
+    ],
+  },
+  news: {
+    title: 'Recently improved',
+    lead: 'KeepFlow is written with KeepFlow. Whatever is missing gets added.',
+    items: [
+      { version: 'v0.2.0', title: 'Chronicle', text: 'Turns everything from the first commit to today into an illustrated story and a poster you can share. The interface moves to the suite’s shared shell.' },
+      { version: 'v0.1.2', title: 'Carries on after a limit', text: 'Recognises usage limits in Claude Code, Codex and Antigravity, and sends the next instruction once they reset.' },
+      { version: 'v0.1.1', title: 'Reads the new Codex logs', text: 'Codex switched to compressed session logs. Your history shows up as before.' },
+    ],
+  },
+  story: {
+    title: 'My story',
+    quote: 'I work on several projects with three AI assistants beside me. Writing the code isn’t the hard part. Remembering where I stopped is.',
+    more: 'Read the whole story',
+    moments: [
+      { date: '3 December', title: 'Tying up loose ends', text: 'The first version came out that day: scan the repositories, read sessions from three tools and match them to commits. A second computer could pick up the thread.' },
+      { date: '14 December', title: 'No more waiting up for a limit', text: 'Being cut off mid-task is everyday life with AI. So KeepFlow remembers the reset time and says “continue” for me.' },
+      { date: '24 December', title: 'Writing down the way here', text: 'How these apps grew was scattered across sessions and commits. Chronicle puts it in a line you can see.' },
+    ],
+  },
+  privacy: {
+    title: 'What you tell your AI is between the two of you',
+    lead: 'Sessions hold ideas, code and half-formed thoughts. KeepFlow reads them on your computer only.',
+    items: [
+      { icon: 'eye', title: 'Read-only', text: 'Logs and databases are opened without locks and never changed or deleted.' },
+      { icon: 'shield', title: 'Credentials stay put', text: 'Your GitHub token lives on this device and is never synced.' },
+      { icon: 'lock', title: 'Encrypted, then uploaded', text: 'With sync on, the cloud only ever holds ciphertext. The key stays on your devices.' },
+    ],
+    more: 'How sync and privacy work',
+    href: '/docs/sync-and-privacy',
+  },
+  download: { title: 'Ten seconds tomorrow to pick up tonight', lead: 'Download one file, open it and choose the folder where your code lives. Past sessions and commits will line up by themselves.' },
+}

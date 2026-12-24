@@ -1,9 +1,9 @@
 ---
-title: 本地优先与 COS 加密同步
+title: 同步与隐私
 description: KeepFlow 本机 SQLite 存储结构、GitHub Token 严格隔离策略以及多机加密对话正文同步机制
 ---
 
-# 本地优先与 COS 加密同步
+# 同步与隐私
 
 ## 本地数据目录与隐私边界
 

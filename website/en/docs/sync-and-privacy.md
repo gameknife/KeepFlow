@@ -1,9 +1,9 @@
 ---
-title: Privacy & Encrypted COS Sync
+title: Sync and privacy
 description: Local SQLite storage layout, GitHub token isolation and end-to-end encrypted multi-machine COS sync
 ---
 
-# Privacy & Encrypted COS Sync
+# Sync and privacy
 
 ## Local-First Storage & Boundaries
 

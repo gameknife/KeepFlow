@@ -767,7 +767,8 @@ fn parse_claude_session_file(
                 }
                 if let Some(msg) = obj.get("message") {
                     if let Some(m) = msg.get("model").and_then(Value::as_str) {
-                        if !m.is_empty() {
+                        // Limit and API-error notices are written as "<synthetic>".
+                        if !m.is_empty() && !m.starts_with('<') {
                             model = Some(m.to_string());
                         }
                     }

@@ -1,23 +1,47 @@
 ---
-title: Architecture & Suite Kit
-description: KeepFlow Tauri 2 + Rust + SQLite FTS5 architecture and keep-suite-kit shared integration
+title: Architecture
+description: How KeepFlow is laid out, how data flows, how it is tested and what it shares with the Keep Suite.
 ---
 
-# Architecture & Suite Kit
+# Architecture
 
-## Desktop Stack
+## Layout
 
-KeepFlow is built with **Tauri 2 + React 19 + TypeScript 5.8 + Vite 7 + Rust + SQLite (FTS5)**:
+```text
+src/                Frontend: React 19, TypeScript, Vite
+src-tauri/          Native side: Rust, Tauri 2, SQLite
+scripts/            Packaging and checks
+website/            The content of this website
+CHANGELOG.md        Release notes, used on GitHub and here
+```
 
-- **`git_scanner.rs`**: Windowless Git discovery, `porcelain=v2` workspace pulse, `--numstat` commit history and editor/terminal launching.
-- **`sessions.rs`**: Read-only incremental parsers for Claude Code JSONL, Codex rollout JSONL and Antigravity lock-free DB copies, transcripts and artifacts.
-- **`store.rs`**: Bundled `rusqlite` with FTS5 full-text search, session ↔ commit soft-linking, dual-track annual heatmap aggregation and path alias normalization.
-- **`github.rs`**: ETag-cached GitHub REST client for cross-repo PR diffs, CI checks, merges, issue comments and AI-assisted PR drafts.
-- **`sync.rs`**: Multi-machine snapshot reconciliation and `KSBL` encrypted blob batch syncing via `keep-sync-cos`.
+## How data flows
 
-## Shared keep-suite-kit Integration
+| File | Responsibility |
+| :--- | :--- |
+| `git_scanner.rs` | Finds repositories, reads branches, changes and commits, opens terminals and editors |
+| `sessions.rs` | Reads Claude Code, Codex and Antigravity sessions |
+| `session_resume.rs` | Recognises usage limits and resumes sessions on time |
+| `store.rs` | SQLite storage, full-text search, matching sessions to commits by time |
+| `github.rs` | Cached pull requests, issues, checks and merges |
+| `sync.rs` | Merging between devices and encrypted conversation sync |
 
-- `@keep-suite/brand`: Vector SVG wordmarks (outlined glyphs) and desktop app icons.
-- `@keep-suite/tokens`: Paper Light / Warm Night Dark themes × 4 shared palettes (KeepFlow defaults to `warm` Warm Ochre Gold) and embedded `Keep Serif`.
-- `@keep-suite/ui`: 34px frameless `OverlayTitlebar`, `BrandLockup`, `UtilityCluster`, `FocusSheet`, `CosSyncPanel`, and signed `UpdatePrompt` / `useAppUpdate`.
-- `keep-tauri-core` & `keep-sync-cos`: Portable path anchoring, WebView2 isolation, safe external URL opener, minisign in-place updater and encrypted COS sync engine.
+Session logs are never written to. Database sources are copied before reading, so running tools are not disturbed.
+
+```bash
+npm run test:rust    # log parsing, Git matching, limits and sync merging
+```
+
+## Shared with the suite
+
+KeepWise, KeepPace, KeepFlow and KeepDesk all build on [keep-suite-kit](https://github.com/gameknife/keep-suite-kit), so each repository only holds its own features:
+
+| Module | Provides |
+| :--- | :--- |
+| `@keep-suite/brand` | Icons and wordmarks |
+| `@keep-suite/tokens` | Palettes, type scale, radii and the bundled serif |
+| `@keep-suite/ui` | Window shell, sidebar, page covers, sync panel and update prompt |
+| `@keep-suite/site` | The look and layout of this website |
+| `keep-tauri-core` | Data locations, windows, signature checks and in-place updates |
+| `keep-sync-cos` | End-to-end encrypted sync |
+| GitHub workflows | Checks, releases and website deployment |

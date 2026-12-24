@@ -1,3 +1,6 @@
 node_modules/
-.vitepress/cache/
 .vitepress/dist/
+.vitepress/cache/
+# Copied from keep-suite-kit by @keep-suite/site
+public/brand/
+public/fonts/

@@ -239,7 +239,7 @@ function getPalette(theme: PosterTheme): Palette {
 
 const FONT_SERIF = '"Keep Serif", "Noto Serif SC", "Songti SC", "STSong", Georgia, serif';
 const FONT_SANS = '"Segoe UI Variable", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif';
-const FONT_MONO = 'ui-monospace, "Cascadia Code", Consolas, monospace';
+const FONT_MONO = 'ui-monospace, "Cascadia Code", Consolas, "PingFang SC", "Microsoft YaHei UI", monospace';
 
 function roundRect(
   ctx: CanvasRenderingContext2D,
@@ -513,7 +513,7 @@ function drawEvolutionChartOnCanvas(
     ctx.font = `700 20px ${FONT_MONO}`;
     const label = `+${formatLinesCompact(chronicle.totalAdditions)} LOC`;
     const lw = ctx.measureText(label).width;
-    ctx.fillText(label, Math.min(chartX + chartW - lw, lastPt.px - lw + 8), Math.max(chartY + 22, lastPt.py - 12));
+    ctx.fillText(label, Math.min(chartX + chartW - lw, lastPt.px - lw + 8), lastPt.py - 14);
   }
 
   // X-axis ticks (first, middle, last)
