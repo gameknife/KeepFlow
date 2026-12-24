@@ -298,6 +298,29 @@ CREATE TABLE IF NOT EXISTS chronicle_drafts (
 CREATE INDEX IF NOT EXISTS idx_chronicle_drafts_project ON chronicle_drafts(project_id, updated_at DESC);
 "#;
 
+/// `P:\x` 或 `p:/x`。同步过来的会话可能来自另一种系统，所以按路径本身判断，而不是看当前系统。
+fn has_drive_letter(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Windows 路径不区分大小写，其余系统保持原样。
+fn fold_path_case(path: &str, windows_path: bool) -> String {
+    if cfg!(windows) || windows_path {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+/// 非 Windows 系统解析 `file:///p:/x` 会得到 `/p:/x`，去掉多余的斜杠。
+fn strip_slash_before_drive(path: &str) -> &str {
+    match path.strip_prefix('/') {
+        Some(rest) if has_drive_letter(rest) => rest,
+        _ => path,
+    }
+}
+
 pub fn normalize_path_key(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     if s.is_empty() {
@@ -316,15 +339,12 @@ pub fn normalize_path_key(raw: &str) -> String {
     if let Some(rest) = s.strip_prefix(r"\\?\") {
         s = rest.to_string();
     }
-    s = s.replace('\\', "/");
+    s = strip_slash_before_drive(&s.replace('\\', "/")).to_string();
     while s.ends_with('/') && s.len() > 3 {
         s.pop();
     }
-    if cfg!(windows) {
-        s.to_lowercase()
-    } else {
-        s
-    }
+    let windows_path = has_drive_letter(&s);
+    fold_path_case(&s, windows_path)
 }
 
 fn percent_decode_basic(input: &str) -> String {
@@ -3041,11 +3061,10 @@ fn is_non_project_root(norm_root: &str) -> bool {
 }
 
 fn is_absolute_file_path(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
     raw.starts_with('/')
         || raw.starts_with('\\')
         || raw.starts_with("file://")
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || has_drive_letter(raw)
 }
 
 /// Keep only modified files that live inside one of `project_roots`, normalizing them to
@@ -3094,12 +3113,9 @@ where
             if let Some(rest) = clean.strip_prefix(r"\\?\") {
                 clean = rest.to_string();
             }
-            let slash = clean.replace('\\', "/");
-            let norm = if cfg!(windows) {
-                slash.to_lowercase()
-            } else {
-                slash.clone()
-            };
+            let slash = strip_slash_before_drive(&clean.replace('\\', "/")).to_string();
+            let windows_path = has_drive_letter(&slash);
+            let norm = fold_path_case(&slash, windows_path);
 
             let mut matched_rel: Option<String> = None;
             for root in &norm_roots {
@@ -3117,12 +3133,7 @@ where
                 }
             }
             if let Some(rel) = matched_rel {
-                let key = if cfg!(windows) {
-                    rel.to_lowercase()
-                } else {
-                    rel.clone()
-                };
-                dedup.entry(key).or_insert(rel);
+                dedup.entry(fold_path_case(&rel, windows_path)).or_insert(rel);
             }
         } else {
             let mut rel = trimmed.replace('\\', "/");
@@ -3137,12 +3148,7 @@ where
             {
                 continue;
             }
-            let key = if cfg!(windows) {
-                rel.to_lowercase()
-            } else {
-                rel.clone()
-            };
-            dedup.entry(key).or_insert(rel);
+            dedup.entry(fold_path_case(&rel, false)).or_insert(rel);
         }
     }
 
