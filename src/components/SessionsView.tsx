@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Cloud, RefreshCw, Search } from "lucide-react";
+import { CoverPlate } from "@keep-suite/ui";
 import {
   computeTokenStats,
   flowApi,
@@ -232,31 +233,32 @@ export function SessionsView({
   }, [aiSources]);
 
   return (
-    <div className="flow-container is-fill">
-      <header className="flow-hero">
-        <div>
-          <h1 className="flow-serif-title">会话</h1>
-          <p className="flow-subtitle">{subtitle}</p>
-        </div>
-        <div className="flow-actions">
-          <button
-            type="button"
-            className="kf-btn"
-            disabled={rescanning}
-            onClick={async () => {
-              setRescanning(true);
-              try {
-                await onRescanSessions();
-              } finally {
-                setRescanning(false);
-              }
-            }}
-          >
-            <RefreshCw size={14} className={rescanning ? "ks-spin" : ""} />
-            {rescanning ? "正在重新索引…" : "重新索引"}
-          </button>
-        </div>
-      </header>
+    <div className="ks-page is-fill">
+      <CoverPlate
+        variant="page"
+        title="会话"
+        sub={subtitle}
+        actions={
+          <>
+            <button
+              type="button"
+              className="kf-btn"
+              disabled={rescanning}
+              onClick={async () => {
+                setRescanning(true);
+                try {
+                  await onRescanSessions();
+                } finally {
+                  setRescanning(false);
+                }
+              }}
+            >
+              <RefreshCw size={14} className={rescanning ? "ks-spin" : ""} />
+              {rescanning ? "正在重新索引…" : "重新索引"}
+            </button>
+          </>
+        }
+      />
 
       <section className="kf-sess-pane" aria-label="会话浏览">
         <div className="kf-sess-side" onKeyDown={onSideKeyDown}>

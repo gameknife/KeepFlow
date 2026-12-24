@@ -425,7 +425,7 @@ export function ProjectWorkspace({
   const lifecycle = LIFECYCLE_TAG[project.lifecycleStatus];
 
   return (
-    <div className="flow-container">
+    <div className="ks-page">
       <header className="kf-ws-head">
         <div className="kf-ws-head-main">
           <nav className="kf-ws-crumb" aria-label="面包屑">

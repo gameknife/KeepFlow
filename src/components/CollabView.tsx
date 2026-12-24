@@ -10,6 +10,7 @@ import {
   Tag,
   XCircle,
 } from "lucide-react";
+import { CoverPlate } from "@keep-suite/ui";
 import {
   flowApi,
   formatRelativeTime,
@@ -106,52 +107,55 @@ export function CollabView({
   };
 
   return (
-    <div className="flow-container">
-      <header className="flow-hero">
-        <div>
-          <h1 className="flow-serif-title">GitHub 协作收件箱</h1>
-          <p className="flow-subtitle">
+    <div className="ks-page">
+      <CoverPlate
+        variant="page"
+        title="GitHub 协作收件箱"
+        sub={
+          <>
             跨 {ghProjects.length} 个已绑定 GitHub 仓库集中处理 Pull Requests、Issues 与 Releases
-          </p>
-        </div>
-        <div className="flow-actions">
-          {!githubAuth?.configured && (
-            <button type="button" className="kf-btn" onClick={onOpenSettingsGithub}>
-              连接 GitHub Token
+          </>
+        }
+        actions={
+          <>
+            {!githubAuth?.configured && (
+              <button type="button" className="kf-btn" onClick={onOpenSettingsGithub}>
+                连接 GitHub Token
+              </button>
+            )}
+            <button
+              type="button"
+              className="kf-btn"
+              onClick={() => onOpenCreatePr(projectId === "all" ? undefined : projectId)}
+            >
+              <GitPullRequest size={14} /> 发起 PR
             </button>
-          )}
-          <button
-            type="button"
-            className="kf-btn"
-            onClick={() => onOpenCreatePr(projectId === "all" ? undefined : projectId)}
-          >
-            <GitPullRequest size={14} /> 发起 PR
-          </button>
-          <button
-            type="button"
-            className="kf-btn is-primary"
-            onClick={() => onOpenCreateIssue(projectId === "all" ? undefined : projectId)}
-          >
-            <Plus size={14} /> 发起 Issue
-          </button>
-          <button
-            type="button"
-            className="kf-btn"
-            disabled={syncing}
-            onClick={async () => {
-              setSyncing(true);
-              try {
-                await onSyncGithubAll();
-              } finally {
-                setSyncing(false);
-              }
-            }}
-          >
-            <RefreshCw size={14} className={syncing ? "ks-spin" : ""} />
-            {syncing ? "同步中…" : "同步 GitHub"}
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              className="kf-btn is-primary"
+              onClick={() => onOpenCreateIssue(projectId === "all" ? undefined : projectId)}
+            >
+              <Plus size={14} /> 发起 Issue
+            </button>
+            <button
+              type="button"
+              className="kf-btn"
+              disabled={syncing}
+              onClick={async () => {
+                setSyncing(true);
+                try {
+                  await onSyncGithubAll();
+                } finally {
+                  setSyncing(false);
+                }
+              }}
+            >
+              <RefreshCw size={14} className={syncing ? "ks-spin" : ""} />
+              {syncing ? "同步中…" : "同步 GitHub"}
+            </button>
+          </>
+        }
+      />
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
         <div className="kf-segmented">

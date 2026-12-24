@@ -9,7 +9,7 @@ import {
   Play,
   RefreshCw,
 } from "lucide-react";
-import { chineseDateLabel } from "@keep-suite/ui";
+import { chineseDateLabel, CoverPlate } from "@keep-suite/ui";
 import {
   flowApi,
   formatClock,
@@ -226,7 +226,7 @@ export function OverviewView({
 
   if (!data) {
     return (
-      <div className="flow-container">
+      <div className="ks-page">
         <div className="kf-empty">正在载入今日…</div>
       </div>
     );
@@ -267,23 +267,23 @@ export function OverviewView({
   let tlIndex = 0;
 
   return (
-    <div className="flow-container">
-      <header className="flow-hero">
-        <div>
-          <div className="flow-date-eyebrow">{todayLabel}</div>
-          <h1 className="flow-serif-title">{data.greeting}</h1>
-          <p className="flow-subtitle">{data.briefing}</p>
-        </div>
-        <div className="flow-actions">
-          <button type="button" className="kf-btn is-ghost" onClick={onOpenNewNote}>
-            <PenLine size={14} /> 记一笔
-          </button>
-          <button type="button" className="kf-btn" disabled={scanning} onClick={onScanAll}>
-            <RefreshCw size={14} className={scanning ? "ks-spin" : ""} />
-            {scanning ? "正在盘点…" : "盘点"}
-          </button>
-        </div>
-      </header>
+    <div className="ks-page">
+      <CoverPlate
+        eyebrow={todayLabel}
+        title={data.greeting}
+        sub={data.briefing}
+        actions={
+          <>
+            <button type="button" className="kf-btn is-ghost" onClick={onOpenNewNote}>
+              <PenLine size={14} /> 记一笔
+            </button>
+            <button type="button" className="kf-btn" disabled={scanning} onClick={onScanAll}>
+              <RefreshCw size={14} className={scanning ? "ks-spin" : ""} />
+              {scanning ? "正在盘点…" : "盘点"}
+            </button>
+          </>
+        }
+      />
 
       {/* 继续上次的工作 */}
       <section aria-label="继续上次的工作">

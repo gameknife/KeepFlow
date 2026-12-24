@@ -165,7 +165,7 @@ export function ChroniclePosterModal({
                 : "正在排版渲染高清画布…"}
             </p>
           </div>
-          <div className="flow-actions">
+          <div className="kf-actions">
             <button
               type="button"
               className="kf-btn is-sm"

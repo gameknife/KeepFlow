@@ -344,8 +344,8 @@ export function SettingsSheet({
                 <div className="kf-segmented">
                   {(
                     [
-                      ["light", "玉瓷浅色"],
-                      ["dark", "曜石深色"],
+                      ["light", "纸本浅色"],
+                      ["dark", "夜读深色"],
                       ["system", "跟随系统"],
                     ] as Array<[ThemeMode, string]>
                   ).map(([mode, label]) => (
@@ -362,7 +362,7 @@ export function SettingsSheet({
               </div>
 
               <div className="kf-field">
-                <label>知系共享色板（知脉默认：晨曦暖金）</label>
+                <label>知系共享色板（知脉默认：赭金）</label>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
                   {SUITE_PALETTE_OPTIONS.map((opt) => {
                     const active = appearance.palette === opt.id;
@@ -504,8 +504,8 @@ export function SettingsSheet({
                     }}
                   >
                     <div>
-                      <div style={{ fontSize: 15, fontWeight: 700 }}>知脉 · KeepFlow</div>
-                      <div style={{ fontSize: 12.5, color: "var(--ks-muted)", marginTop: 3 }}>
+                      <div style={{ fontSize: 14, fontWeight: 700 }}>知脉 · KeepFlow</div>
+                      <div style={{ fontSize: 13, color: "var(--ks-muted)", marginTop: 3 }}>
                         当前版本 <span className="ks-mono">v{appVersion}</span> · 知系 Keep Suite 桌面研发中枢
                       </div>
                     </div>
@@ -570,14 +570,14 @@ export function SettingsSheet({
                     </div>
                   )}
 
-                  <div style={{ fontSize: 12.5, color: "var(--ks-muted)", marginTop: 12, lineHeight: 1.7 }}>
+                  <div style={{ fontSize: 13, color: "var(--ks-muted)", marginTop: 12, lineHeight: 1.7 }}>
                     应用启动后会自动检查 GitHub Releases 的 <span className="ks-mono">latest.json</span>，
                     下载前校验知系发布密钥的 minisign 签名；Windows 单文件版与 macOS 应用包均支持原位原子替换并保留本地数据。
                   </div>
                 </div>
 
                 <div className="kf-card" style={{ padding: "14px 18px" }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 10 }}>项目链接</div>
+                  <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>项目链接</div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                     <button
                       type="button"

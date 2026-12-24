@@ -7,6 +7,7 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
+import { CoverPlate } from "@keep-suite/ui";
 import {
   computeTokenStats,
   flowApi,
@@ -214,45 +215,44 @@ export function ReviewView({
   );
 
   return (
-    <div className="flow-container">
-      <header className="flow-hero">
-        <div>
-          <h1 className="flow-serif-title">研发盘点与手记</h1>
-          <p className="flow-subtitle">
-            按阶段回顾各项目投入占比、人机协作分布与工程思考，一键导出周报或纸本手记海报
-          </p>
-        </div>
-        <div className="flow-actions">
-          <div className="kf-segmented">
-            {[
-              [7, "近 7 日"],
-              [30, "近 30 日"],
-              [90, "近 90 日"],
-              [365, "全年"],
-            ].map(([d, label]) => (
-              <button
-                key={d}
-                type="button"
-                className={`kf-seg-btn ${rangeDays === d ? "is-active" : ""}`}
-                onClick={() => setRangeDays(Number(d))}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <button type="button" className="kf-btn" onClick={() => void handleCopyMarkdown()}>
-            <Copy size={14} /> 复制周报 MD
-          </button>
-          <button
-            type="button"
-            className="kf-btn is-primary"
-            disabled={exporting || !report}
-            onClick={() => void handleExportPoster()}
-          >
-            <ImageIcon size={14} /> {exporting ? "绘制中…" : "导出手记海报"}
-          </button>
-        </div>
-      </header>
+    <div className="ks-page">
+      <CoverPlate
+        variant="page"
+        title="研发盘点与手记"
+        sub="按阶段回顾各项目投入占比、人机协作分布与工程思考，一键导出周报或纸本手记海报"
+        actions={
+          <>
+            <div className="kf-segmented">
+              {[
+                [7, "近 7 日"],
+                [30, "近 30 日"],
+                [90, "近 90 日"],
+                [365, "全年"],
+              ].map(([d, label]) => (
+                <button
+                  key={d}
+                  type="button"
+                  className={`kf-seg-btn ${rangeDays === d ? "is-active" : ""}`}
+                  onClick={() => setRangeDays(Number(d))}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button type="button" className="kf-btn" onClick={() => void handleCopyMarkdown()}>
+              <Copy size={14} /> 复制周报 MD
+            </button>
+            <button
+              type="button"
+              className="kf-btn is-primary"
+              disabled={exporting || !report}
+              onClick={() => void handleExportPoster()}
+            >
+              <ImageIcon size={14} /> {exporting ? "绘制中…" : "导出手记海报"}
+            </button>
+          </>
+        }
+      />
 
       {report && (
         <>

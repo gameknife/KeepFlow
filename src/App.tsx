@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   BookOpen,
-  ChevronLeft,
-  ChevronRight,
   FolderGit2,
+  GitBranch,
   GitPullRequest,
   MessageSquareText,
   Route,
@@ -18,10 +17,10 @@ import {
   type SuiteAppearance,
 } from "@keep-suite/tokens";
 import {
-  BrandLockup,
   OverlayTitlebar,
+  SuiteShell,
+  SuiteSidebar,
   UpdatePrompt,
-  UtilityCluster,
   useAppUpdate,
   useCosSync,
 } from "@keep-suite/ui";
@@ -73,13 +72,8 @@ export function App() {
   const [dashboard, setDashboard] = useState<DashboardOverview | null>(null);
   const [projects, setProjects] = useState<ProjectCardView[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState<ProjectWorkspaceDetail | null>(null);
-  const mainRef = useRef<HTMLElement | null>(null);
   const workspaceProjectId = selectedWorkspace?.card.project.id ?? null;
 
-  // 换页面、进出项目详情时回到顶部，避免停在上一页的滚动位置
-  useEffect(() => {
-    mainRef.current?.scrollTo({ top: 0 });
-  }, [view, workspaceProjectId]);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
@@ -262,255 +256,225 @@ export function App() {
         <UpdatePrompt api={flowUpdateApi} appName="知脉" controller={appUpdate} />
       )}
 
-      <div className={`flow-shell ${collapsed ? "is-collapsed" : ""}`}>
-        <aside className="flow-sidebar">
-          <div className="flow-sidebar-head">
-            <BrandLockup appId="keepflow" theme={resolvedTheme} collapsed={collapsed} />
-            {!collapsed && (
+      <SuiteShell
+        collapsed={collapsed}
+        scrollKey={`${view}:${workspaceProjectId ?? ""}`}
+        sidebar={
+          <SuiteSidebar<FlowView>
+            appId="keepflow"
+            theme={resolvedTheme}
+            collapsed={collapsed}
+            onToggleCollapsed={() => setCollapsed((v) => !v)}
+            groups={[
+              {
+                items: [
+                  { id: "overview", label: "今日", icon: Sunrise },
+                  { id: "projects", label: "项目", icon: FolderGit2, badge: dashboard?.dirtyProjects },
+                  { id: "sessions", label: "会话", icon: MessageSquareText },
+                  { id: "collab", label: "协作", icon: GitPullRequest, badge: totalOpenCollab },
+                ],
+              },
+              {
+                items: [
+                  { id: "chronicle", label: "演进", icon: Route },
+                  { id: "review", label: "复盘", icon: BookOpen },
+                ],
+              },
+            ]}
+            activeId={view}
+            onSelect={(id) => {
+              setView(id);
+              if (id === "projects") setSelectedWorkspace(null);
+            }}
+            primaryAction={{
+              label: "记一笔",
+              title: "记下灵感、决策或待办",
+              onClick: () => setNoteEditorState({ open: true }),
+            }}
+            status={
               <button
                 type="button"
-                className="flow-collapse-btn"
-                title="收起侧栏"
-                onClick={() => setCollapsed(true)}
-              >
-                <ChevronLeft size={15} />
-              </button>
-            )}
-          </div>
-
-          {collapsed && (
-            <div style={{ display: "flex", justifyContent: "center", paddingBottom: 4 }}>
-              <button
-                type="button"
-                className="flow-collapse-btn"
-                title="展开侧栏"
-                onClick={() => setCollapsed(false)}
-              >
-                <ChevronRight size={15} />
-              </button>
-            </div>
-          )}
-
-          <nav className="flow-nav" aria-label="主导航">
-            {(
-              [
-                ["overview", "今日", Sunrise, 0],
-                ["projects", "项目", FolderGit2, dashboard?.dirtyProjects ?? 0],
-                ["sessions", "会话", MessageSquareText, 0],
-                ["collab", "协作", GitPullRequest, totalOpenCollab],
-                ["chronicle", "演进", Route, 0],
-                ["review", "复盘", BookOpen, 0],
-              ] as const
-            ).map(([id, label, Icon, badge]) => (
-              <button
-                key={id}
-                type="button"
-                className={`flow-nav-item ${view === id ? "is-active" : ""}`}
-                title={label}
-                onClick={() => {
-                  setView(id);
-                  if (id === "projects") setSelectedWorkspace(null);
-                }}
-              >
-                <Icon size={17} strokeWidth={1.8} />
-                {!collapsed && <span>{label}</span>}
-                {!collapsed && badge > 0 && <span className="flow-nav-badge ks-tnum">{badge}</span>}
-              </button>
-            ))}
-          </nav>
-
-          <div className="flow-sidebar-foot">
-            {!collapsed && (
-              <div
-                className="flow-status-pill"
+                className="ks-status-card"
+                title="管理 GitHub 与三端 AI 源路径"
                 onClick={() => setSettingsState({ open: true, tab: "workspace" })}
-                title="点击管理 GitHub 与三端 AI 源路径"
               >
-                <div className="flow-status-line">
-                  <span
-                    className={`flow-dot ${dashboard?.githubAuth.configured ? "is-ok" : ""}`}
-                  />
-                  <span>
+                <span className="ks-status-icon">
+                  <GitBranch size={16} />
+                </span>
+                <span className="ks-status-body">
+                  <span className="ks-status-name">
+                    <span
+                      className={`ks-status-dot ${dashboard?.githubAuth.configured ? "is-ok" : ""}`}
+                    />
                     {dashboard?.githubAuth.configured
-                      ? `GitHub · @${privacyMasked ? "•••" : dashboard.githubAuth.username ?? "已连"}`
+                      ? `@${privacyMasked ? "•••" : dashboard.githubAuth.username ?? "已连接"}`
                       : "GitHub 未连接"}
                   </span>
-                </div>
-                <div className="flow-status-line" style={{ color: "var(--ks-muted)" }}>
-                  <span className="flow-dot is-claude" />
-                  <span className="flow-dot is-codex" />
-                  <span className="flow-dot is-ag" />
-                  <span>{availableAiCount} / 3 个 AI 源已就绪</span>
-                </div>
-              </div>
-            )}
-
-            <UtilityCluster
-              syncState={cosSync.indicatorState}
-              syncTitle={cosSync.indicatorTitle}
-              onSyncClick={cosSync.handleQuickIndicatorClick}
-              theme={resolvedTheme}
-              onToggleTheme={() =>
+                  <span className="ks-status-line">{availableAiCount} / 3 个 AI 源就绪</span>
+                </span>
+              </button>
+            }
+            tools={{
+              syncState: cosSync.indicatorState,
+              syncTitle: cosSync.indicatorTitle,
+              onSyncClick: cosSync.handleQuickIndicatorClick,
+              onToggleTheme: () =>
                 setAppearance((prev) => ({
                   ...prev,
                   themeMode: resolvedTheme === "dark" ? "light" : "dark",
-                }))
-              }
-              privacyMasked={privacyMasked}
-              onTogglePrivacy={() => setPrivacyMasked((v) => !v)}
-              onOpenSettings={() => setSettingsState({ open: true, tab: "workspace" })}
-            />
-          </div>
-        </aside>
+                })),
+              privacyMasked,
+              onTogglePrivacy: () => setPrivacyMasked((v) => !v),
+              onOpenSettings: () => setSettingsState({ open: true, tab: "workspace" }),
+            }}
+          />
+        }
+      >
+        {view === "overview" && (
+          <OverviewView
+            data={dashboard}
+            projects={projects}
+            refreshToken={refreshToken}
+            scanning={scanning}
+            privacyMasked={privacyMasked}
+            onScanAll={() => void handleScanAll(false)}
+            onOpenNewNote={() => setNoteEditorState({ open: true })}
+            onOpenProject={(pid) => void openProjectWorkspace(pid)}
+            onOpenSession={(sid) => setActiveSessionId(sid)}
+            onGoSessions={() => setView("sessions")}
+            onGoCollab={() => setView("collab")}
+            onOpenGithubSettings={() => setSettingsState({ open: true, tab: "github" })}
+            onToast={showToast}
+          />
+        )}
 
-        <main className="flow-main" ref={mainRef}>
-
-          {view === "overview" && (
-            <OverviewView
-              data={dashboard}
-              projects={projects}
-              refreshToken={refreshToken}
-              scanning={scanning}
-              privacyMasked={privacyMasked}
-              onScanAll={() => void handleScanAll(false)}
-              onOpenNewNote={() => setNoteEditorState({ open: true })}
-              onOpenProject={(pid) => void openProjectWorkspace(pid)}
-              onOpenSession={(sid) => setActiveSessionId(sid)}
-              onGoSessions={() => setView("sessions")}
-              onGoCollab={() => setView("collab")}
-              onOpenGithubSettings={() => setSettingsState({ open: true, tab: "github" })}
-              onToast={showToast}
-            />
-          )}
-
-          {view === "projects" && (
-            <ProjectsView
-              projects={projects}
-              ownerLogin={dashboard?.githubAuth.username ?? null}
-              selectedWorkspace={selectedWorkspace}
-              loadingWorkspace={loadingWorkspace}
-              privacyMasked={privacyMasked}
-              onSelectProject={(pid) => void openProjectWorkspace(pid)}
-              onBackToList={() => setSelectedWorkspace(null)}
-              onScanRoot={async (rootPath) => {
-                const rep = await flowApi.scanSingleRoot(rootPath);
-                await loadCoreData();
-                showToast(
-                  `已扫描目录：发现 ${rep.projectsDiscovered} 新项目，更新 ${rep.projectsUpdated} 项目`,
-                );
-              }}
-              onOpenProjectEditor={(card) => setProjectEditorState({ open: true, card })}
-              onRefreshProject={async (pid) => {
-                const ws = await flowApi.refreshProjectGit(pid);
+        {view === "projects" && (
+          <ProjectsView
+            projects={projects}
+            ownerLogin={dashboard?.githubAuth.username ?? null}
+            selectedWorkspace={selectedWorkspace}
+            loadingWorkspace={loadingWorkspace}
+            privacyMasked={privacyMasked}
+            onSelectProject={(pid) => void openProjectWorkspace(pid)}
+            onBackToList={() => setSelectedWorkspace(null)}
+            onScanRoot={async (rootPath) => {
+              const rep = await flowApi.scanSingleRoot(rootPath);
+              await loadCoreData();
+              showToast(
+                `已扫描目录：发现 ${rep.projectsDiscovered} 新项目，更新 ${rep.projectsUpdated} 项目`,
+              );
+            }}
+            onOpenProjectEditor={(card) => setProjectEditorState({ open: true, card })}
+            onRefreshProject={async (pid) => {
+              const ws = await flowApi.refreshProjectGit(pid);
+              setSelectedWorkspace(ws);
+              await loadCoreData();
+            }}
+            onSyncProjectGithub={async (pid) => {
+              try {
+                const ws = await flowApi.githubSyncProject(pid);
                 setSelectedWorkspace(ws);
                 await loadCoreData();
-              }}
-              onSyncProjectGithub={async (pid) => {
-                try {
-                  const ws = await flowApi.githubSyncProject(pid);
-                  setSelectedWorkspace(ws);
-                  await loadCoreData();
-                  showToast("已同步该项目 GitHub Issues / PR / Releases");
-                } catch (e) {
-                  showToast(String(e), true);
-                }
-              }}
-              onOpenSession={(sid) => setActiveSessionId(sid)}
-              onOpenCreateIssue={(pid) => setCreateIssueState({ open: true, projectId: pid })}
-              onOpenCreatePr={(pid) => setCreatePrState({ open: true, projectId: pid })}
-              onOpenIssueDetail={(issue) => setActiveIssue(issue)}
-              onOpenPrDetail={(pr) => setActivePr(pr)}
-              onOpenNoteEditor={(pid, note) => setNoteEditorState({ open: true, projectId: pid, note })}
-              onOpenChronicle={(pid) => {
-                setChronicleProjectId(pid);
-                setView("chronicle");
-              }}
-              onMergeProjects={async (ids) => {
-                try {
-                  const kept = await flowApi.mergeProjects(ids);
-                  await loadCoreData();
-                  showToast(`已合并为一个项目：${kept.name}`);
-                } catch (e) {
-                  showToast(String(e), true);
-                }
-              }}
-              onToast={showToast}
-            />
-          )}
-
-          {view === "sessions" && (
-            <SessionsView
-              projects={projects}
-              aiSources={dashboard?.aiSources ?? []}
-              privacyMasked={privacyMasked}
-              refreshToken={refreshToken}
-              searchFocusSignal={sessionSearchSignal}
-              onOpenProject={(pid) => void openProjectWorkspace(pid)}
-              onCreateIssueFromSession={(pid, title, body) =>
-                setCreateIssueState({ open: true, projectId: pid, title, body })
+                showToast("已同步该项目 GitHub Issues / PR / Releases");
+              } catch (e) {
+                showToast(String(e), true);
               }
-              onRescanSessions={() => handleScanAll(true)}
-              onToast={showToast}
-            />
-          )}
-
-          {view === "collab" && (
-            <CollabView
-              projects={projects}
-              githubAuth={dashboard?.githubAuth ?? null}
-              privacyMasked={privacyMasked}
-              refreshToken={refreshToken}
-              onSyncGithubAll={handleSyncGithubAll}
-              onOpenSettingsGithub={() => setSettingsState({ open: true, tab: "github" })}
-              onOpenCreateIssue={(pid) => setCreateIssueState({ open: true, projectId: pid })}
-              onOpenCreatePr={(pid) => setCreatePrState({ open: true, projectId: pid })}
-              onOpenIssueDetail={(issue) => setActiveIssue(issue)}
-              onOpenPrDetail={(pr) => setActivePr(pr)}
-            />
-          )}
-
-          {view === "chronicle" && (
-            <ChronicleView
-              projects={projects}
-              initialProjectId={chronicleProjectId}
-              privacyMasked={privacyMasked}
-              resolvedTheme={resolvedTheme}
-              refreshToken={refreshToken}
-              onOpenSession={(sid) => setActiveSessionId(sid)}
-              onRefreshProjectGit={async (pid) => {
-                await flowApi.refreshProjectGit(pid);
+            }}
+            onOpenSession={(sid) => setActiveSessionId(sid)}
+            onOpenCreateIssue={(pid) => setCreateIssueState({ open: true, projectId: pid })}
+            onOpenCreatePr={(pid) => setCreatePrState({ open: true, projectId: pid })}
+            onOpenIssueDetail={(issue) => setActiveIssue(issue)}
+            onOpenPrDetail={(pr) => setActivePr(pr)}
+            onOpenNoteEditor={(pid, note) => setNoteEditorState({ open: true, projectId: pid, note })}
+            onOpenChronicle={(pid) => {
+              setChronicleProjectId(pid);
+              setView("chronicle");
+            }}
+            onMergeProjects={async (ids) => {
+              try {
+                const kept = await flowApi.mergeProjects(ids);
                 await loadCoreData();
-              }}
-              onToast={showToast}
-            />
-          )}
+                showToast(`已合并为一个项目：${kept.name}`);
+              } catch (e) {
+                showToast(String(e), true);
+              }
+            }}
+            onToast={showToast}
+          />
+        )}
 
-          {view === "review" && (
-            <ReviewView
-              projects={projects}
-              heatmap={dashboard?.heatmap ?? []}
-              privacyMasked={privacyMasked}
-              refreshToken={refreshToken}
-              onOpenProject={(pid) => void openProjectWorkspace(pid)}
-              onOpenSession={(sid) => setActiveSessionId(sid)}
-              onOpenNoteEditor={(pid, note) =>
-                setNoteEditorState({ open: true, projectId: pid, note })
-              }
-              onConvertNoteToIssue={(note) =>
-                setCreateIssueState({
-                  open: true,
-                  projectId: note.projectId ?? undefined,
-                  title: note.title,
-                  body: note.content,
-                  sourceNoteId: note.id,
-                })
-              }
-              onRefreshAll={() => void loadCoreData()}
-              onToast={showToast}
-            />
-          )}
-        </main>
-      </div>
+        {view === "sessions" && (
+          <SessionsView
+            projects={projects}
+            aiSources={dashboard?.aiSources ?? []}
+            privacyMasked={privacyMasked}
+            refreshToken={refreshToken}
+            searchFocusSignal={sessionSearchSignal}
+            onOpenProject={(pid) => void openProjectWorkspace(pid)}
+            onCreateIssueFromSession={(pid, title, body) =>
+              setCreateIssueState({ open: true, projectId: pid, title, body })
+            }
+            onRescanSessions={() => handleScanAll(true)}
+            onToast={showToast}
+          />
+        )}
+
+        {view === "collab" && (
+          <CollabView
+            projects={projects}
+            githubAuth={dashboard?.githubAuth ?? null}
+            privacyMasked={privacyMasked}
+            refreshToken={refreshToken}
+            onSyncGithubAll={handleSyncGithubAll}
+            onOpenSettingsGithub={() => setSettingsState({ open: true, tab: "github" })}
+            onOpenCreateIssue={(pid) => setCreateIssueState({ open: true, projectId: pid })}
+            onOpenCreatePr={(pid) => setCreatePrState({ open: true, projectId: pid })}
+            onOpenIssueDetail={(issue) => setActiveIssue(issue)}
+            onOpenPrDetail={(pr) => setActivePr(pr)}
+          />
+        )}
+
+        {view === "chronicle" && (
+          <ChronicleView
+            projects={projects}
+            initialProjectId={chronicleProjectId}
+            privacyMasked={privacyMasked}
+            resolvedTheme={resolvedTheme}
+            refreshToken={refreshToken}
+            onOpenSession={(sid) => setActiveSessionId(sid)}
+            onRefreshProjectGit={async (pid) => {
+              await flowApi.refreshProjectGit(pid);
+              await loadCoreData();
+            }}
+            onToast={showToast}
+          />
+        )}
+
+        {view === "review" && (
+          <ReviewView
+            projects={projects}
+            heatmap={dashboard?.heatmap ?? []}
+            privacyMasked={privacyMasked}
+            refreshToken={refreshToken}
+            onOpenProject={(pid) => void openProjectWorkspace(pid)}
+            onOpenSession={(sid) => setActiveSessionId(sid)}
+            onOpenNoteEditor={(pid, note) =>
+              setNoteEditorState({ open: true, projectId: pid, note })
+            }
+            onConvertNoteToIssue={(note) =>
+              setCreateIssueState({
+                open: true,
+                projectId: note.projectId ?? undefined,
+                title: note.title,
+                body: note.content,
+                sourceNoteId: note.id,
+              })
+            }
+            onRefreshAll={() => void loadCoreData()}
+            onToast={showToast}
+          />
+        )}
+      </SuiteShell>
 
       {/* Interactive FocusSheets */}
       <SessionDetailDrawer

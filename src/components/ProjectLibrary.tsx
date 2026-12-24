@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { ArrowDownUp, Check, ChevronDown, ChevronUp, Combine, Pin, Plus, ScanSearch, Search } from "lucide-react";
+import { CoverPlate } from "@keep-suite/ui";
 import { formatWhen, maskPath, maskProjectLabel, parseTimestamp, SOURCE_META } from "../api";
 import type { GitStatusSnapshot, ProjectCardView } from "../types";
 
@@ -305,28 +306,31 @@ export function ProjectLibrary({
   };
 
   return (
-    <div className="flow-container">
-      <header className="flow-hero">
-        <div>
-          <h1 className="flow-serif-title">项目</h1>
-          <p className="flow-subtitle">
+    <div className="ks-page">
+      <CoverPlate
+        variant="page"
+        title="项目"
+        sub={
+          <>
             {projects.length} 个项目 · {stats.active} 个本周有进展 · {stats.dirty} 个有未提交改动
-          </p>
-        </div>
-        <div className="flow-actions">
-          <button
-            type="button"
-            className="kf-btn"
-            aria-expanded={showScanBar}
-            onClick={() => setShowScanBar((v) => !v)}
-          >
-            <ScanSearch size={14} /> 扫描目录
-          </button>
-          <button type="button" className="kf-btn is-primary" onClick={() => onOpenProjectEditor(undefined)}>
-            <Plus size={14} /> 添加项目
-          </button>
-        </div>
-      </header>
+          </>
+        }
+        actions={
+          <>
+            <button
+              type="button"
+              className="kf-btn"
+              aria-expanded={showScanBar}
+              onClick={() => setShowScanBar((v) => !v)}
+            >
+              <ScanSearch size={14} /> 扫描目录
+            </button>
+            <button type="button" className="kf-btn is-primary" onClick={() => onOpenProjectEditor(undefined)}>
+              <Plus size={14} /> 添加项目
+            </button>
+          </>
+        }
+      />
 
       {showScanBar && (
         <div className="kf-lib-scan">

@@ -16,6 +16,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { CoverPlate } from "@keep-suite/ui";
 import {
   computeTokenStats,
   flowApi,
@@ -368,7 +369,7 @@ export function ChronicleView({
   const totalAi = Math.max(1, claudeCnt + codexCnt + agyCnt);
 
   return (
-    <div className="flow-container">
+    <div className="ks-page">
       {/* Hidden file pickers for screenshots */}
       <input
         ref={coverFileRef}
@@ -395,42 +396,40 @@ export function ChronicleView({
       />
 
       {/* Page Hero */}
-      <header className="flow-hero">
-        <div>
-          <div className="flow-date-eyebrow">VIBE CODING · 构建演进叙事</div>
-          <h1 className="flow-serif-title">项目演进手记</h1>
-          <p className="flow-subtitle">
-            串联多 Agent 协作轨迹、关键 Prompt 意图、Git 代码增长与实机画面，把从 0 到 1 的创造过程策展为高清长图海报
-          </p>
-        </div>
-        <div className="flow-actions">
-          <button
-            type="button"
-            className="kf-btn"
-            disabled={!chronicle || savingDraft}
-            onClick={() => void handleSaveDraft()}
-            title="将当前的标题、勾选节点与配图保存为本地草稿"
-          >
-            <Save size={14} /> {savingDraft ? "保存中…" : dirty ? "保存策展 *" : "已保存策展"}
-          </button>
-          <button
-            type="button"
-            className="kf-btn"
-            disabled={!chronicle}
-            onClick={() => void handleCopyMarkdown()}
-          >
-            <Copy size={14} /> 复制 MD
-          </button>
-          <button
-            type="button"
-            className="kf-btn is-primary"
-            disabled={!chronicle || (chronicle.totalCommits === 0 && chronicle.totalSessions === 0)}
-            onClick={() => setPosterOpen(true)}
-          >
-            <ImageIcon size={14} /> 预览与导出海报
-          </button>
-        </div>
-      </header>
+      <CoverPlate
+        variant="page"
+        title="项目演进手记"
+        sub="串联多 Agent 协作轨迹、关键 Prompt 意图、Git 代码增长与实机画面，把从 0 到 1 的创造过程策展为高清长图海报"
+        actions={
+          <>
+            <button
+              type="button"
+              className="kf-btn"
+              disabled={!chronicle || savingDraft}
+              onClick={() => void handleSaveDraft()}
+              title="将当前的标题、勾选节点与配图保存为本地草稿"
+            >
+              <Save size={14} /> {savingDraft ? "保存中…" : dirty ? "保存策展 *" : "已保存策展"}
+            </button>
+            <button
+              type="button"
+              className="kf-btn"
+              disabled={!chronicle}
+              onClick={() => void handleCopyMarkdown()}
+            >
+              <Copy size={14} /> 复制 MD
+            </button>
+            <button
+              type="button"
+              className="kf-btn is-primary"
+              disabled={!chronicle || (chronicle.totalCommits === 0 && chronicle.totalSessions === 0)}
+              onClick={() => setPosterOpen(true)}
+            >
+              <ImageIcon size={14} /> 预览与导出海报
+            </button>
+          </>
+        }
+      />
 
       {/* Scope & Project Selector Bar */}
       <section className="kf-card kf-chr-filter-card">
@@ -831,7 +830,7 @@ export function ChronicleView({
                   勾选你想展示在长图海报上的关键节点，可编辑阶段标签与故事批注，或直接拖入对应阶段的实机截图
                 </p>
               </div>
-              <div className="flow-actions">
+              <div className="kf-actions">
                 <div className="kf-segmented">
                   <button
                     type="button"
