@@ -207,8 +207,10 @@ body,
 
 .kf-card-title {
   margin: 0;
-  font-size: var(--ks-fs-lg);
+  font-family: var(--ks-font-serif);
+  font-size: var(--ks-fs-title);
   font-weight: 600;
+  letter-spacing: 0.04em;
   color: var(--ks-text);
   display: flex;
   align-items: center;
@@ -252,10 +254,10 @@ body,
 }
 
 .kf-kpi-val {
-  font-size: var(--ks-fs-xl);
-  font-weight: 600;
+  font-family: var(--ks-font-serif);
+  font-size: 26px;
+  font-weight: 400;
   line-height: 1.2;
-  letter-spacing: -0.02em;
   color: var(--ks-text);
 }
 
@@ -1137,8 +1139,10 @@ body,
 
 .kf-sec-head h2 {
   margin: 0;
-  font-size: var(--ks-fs-lg);
+  font-family: var(--ks-font-serif);
+  font-size: var(--ks-fs-title);
   font-weight: 600;
+  letter-spacing: 0.04em;
   color: var(--ks-text);
   display: flex;
   align-items: baseline;
@@ -1146,6 +1150,8 @@ body,
 }
 
 .kf-sec-count {
+  font-family: var(--ks-font-sans);
+  letter-spacing: 0;
   font-size: var(--ks-fs-sm);
   font-weight: 500;
   color: var(--ks-muted);
@@ -2091,10 +2097,15 @@ body,
 }
 
 .kf-ws-title {
+  margin: 0;
   display: flex;
   align-items: center;
   gap: 12px;
   min-width: 0;
+  font-family: var(--ks-font-serif);
+  font-size: var(--ks-fs-2xl);
+  font-weight: 500;
+  letter-spacing: 0.01em;
 }
 
 .kf-ws-meta {
@@ -3268,19 +3279,6 @@ body,
 .kf-toast.is-error {
   background: var(--ks-warn-text);
   color: #ffffff;
-}
-
-/* ── Scrollbar polish ── */
-::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
-}
-::-webkit-scrollbar-thumb {
-  background: var(--ks-border-strong);
-  border-radius: 999px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
 }
 
 @media (max-width: 1100px) {

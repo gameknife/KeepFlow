@@ -506,7 +506,7 @@ export function SettingsSheet({
                     <div>
                       <div style={{ fontSize: 14, fontWeight: 700 }}>知脉 · KeepFlow</div>
                       <div style={{ fontSize: 13, color: "var(--ks-muted)", marginTop: 3 }}>
-                        当前版本 <span className="ks-mono">v{appVersion}</span> · 知系 Keep Suite 桌面研发中枢
+                        当前版本 <span className="ks-tnum">v{appVersion}</span> · 知系 Keep Suite 桌面研发中枢
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: 8 }}>

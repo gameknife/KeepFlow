@@ -219,7 +219,7 @@ export function ReviewView({
       <CoverPlate
         variant="page"
         title="研发盘点与手记"
-        sub="按阶段回顾各项目投入占比、人机协作分布与工程思考，一键导出周报或纸本手记海报"
+        sub="投入、协作与工程思考"
         actions={
           <>
             <div className="kf-segmented">
@@ -260,7 +260,7 @@ export function ReviewView({
             <div className="kf-kpi-card">
               <div className="kf-kpi-label">阶段 Git 提交</div>
               <div className="kf-kpi-val ks-tnum">{report.totalCommits}</div>
-              <div className="kf-kpi-foot ks-mono">
+              <div className="kf-kpi-foot ks-tnum">
                 {report.fromDate} ~ {report.toDate}
               </div>
             </div>
@@ -295,7 +295,7 @@ export function ReviewView({
                   <div className="kf-kpi-label">
                     <span>记录 Token 用量</span>
                     {rTok.cacheHitRate !== null && (
-                      <span className="kf-pill is-good ks-mono">
+                      <span className="kf-pill is-good ks-tnum">
                         命中 {formatPercent(rTok.cacheHitRate)}
                       </span>
                     )}
@@ -303,7 +303,7 @@ export function ReviewView({
                   <div className="kf-kpi-val ks-tnum">{formatTokens(report.totalTokens)}</div>
                   <div className="kf-kpi-foot">
                     {rTok.total > 0 && (
-                      <span className="ks-mono">净耗 {formatTokens(rTok.uncachedTotal)} ·</span>
+                      <span className="ks-tnum">净耗 {formatTokens(rTok.uncachedTotal)} ·</span>
                     )}
                     海报：
                     <button
@@ -353,7 +353,7 @@ export function ReviewView({
                           <span style={{ fontWeight: 600, fontSize: 14 }}>
                             {maskProjectLabel(row.projectName, privacyMasked, false, idx + 1)}
                           </span>
-                          <span className="ks-mono" style={{ fontSize: 12, color: "var(--ks-muted)" }}>
+                          <span className="ks-tnum" style={{ fontSize: 12, color: "var(--ks-muted)" }}>
                             {row.commits} 提交 · {row.sessions} 会话
                             {row.mergedPrs > 0 ? ` · ${row.mergedPrs} PR` : ""}
                           </span>
@@ -374,7 +374,7 @@ export function ReviewView({
                               row.tokenOutput,
                             );
                             return (
-                              <span className="ks-mono" title={formatTokenTooltip(pt)}>
+                              <span className="ks-tnum" title={formatTokenTooltip(pt)}>
                                 {formatTokens(pt.total)} tok
                                 {pt.cacheHitRate !== null
                                   ? ` · 净 ${formatTokens(pt.uncachedTotal)} · 命中 ${formatPercent(pt.cacheHitRate)}`

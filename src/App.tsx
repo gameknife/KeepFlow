@@ -338,7 +338,6 @@ export function App() {
             scanning={scanning}
             privacyMasked={privacyMasked}
             onScanAll={() => void handleScanAll(false)}
-            onOpenNewNote={() => setNoteEditorState({ open: true })}
             onOpenProject={(pid) => void openProjectWorkspace(pid)}
             onOpenSession={(sid) => setActiveSessionId(sid)}
             onGoSessions={() => setView("sessions")}

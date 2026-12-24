@@ -64,7 +64,7 @@ export function EvolutionCurveChart({ chronicle }: CurveProps) {
             <i /> 累计新增代码 (+{formatLinesCompact(chronicle.totalAdditions)})
           </span>
         </div>
-        <div className="kf-chr-hover-readout ks-mono">
+        <div className="kf-chr-hover-readout ks-tnum">
           {hovered ? (
             <>
               <strong>Day {hovered.dayIndex}</strong> · {hovered.date} · {hovered.commits} 提交 · +
@@ -245,7 +245,7 @@ export function MultiAgentSwimlane({
       <div className="kf-swim-meta">
         <span>点击任意会话胶囊可直达完整人机对话回放</span>
         {chronicle.parallelDays > 0 && (
-          <span className="kf-pill is-accent ks-mono">
+          <span className="kf-pill is-accent ks-tnum">
             高亮背景 = 多 Agent 并行日（共 {chronicle.parallelDays} 天 · 峰值 {chronicle.peakConcurrency} 路并发）
           </span>
         )}
@@ -276,7 +276,7 @@ export function MultiAgentSwimlane({
             <div key={lane.key} className="kf-swim-row">
               <div className="kf-swim-label">
                 <span className={`kf-pill ${lane.cls}`}>{lane.label}</span>
-                <span className="kf-swim-cnt ks-mono">{count}</span>
+                <span className="kf-swim-cnt ks-tnum">{count}</span>
               </div>
               <div className="kf-swim-track">
                 {blocks.length === 0 ? (
@@ -310,7 +310,7 @@ export function MultiAgentSwimlane({
           );
         })}
 
-        <div className="kf-swim-axis ks-mono">
+        <div className="kf-swim-axis ks-tnum">
           <span>
             Day 1 · {chronicle.firstDate.slice(5)}
           </span>

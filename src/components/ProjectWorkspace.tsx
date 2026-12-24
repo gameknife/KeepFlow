@@ -341,7 +341,7 @@ export function ProjectWorkspace({
 
     const inner = (
       <>
-        <span className="kf-tl-time ks-mono">{ts ? formatClock(ts) : ""}</span>
+        <span className="kf-tl-time ks-tnum">{ts ? formatClock(ts) : ""}</span>
         <span className="kf-tl-mark" aria-hidden="true">
           {ev.kind === "commit" ? (
             <span className="kf-tl-commit" />
@@ -436,7 +436,7 @@ export function ProjectWorkspace({
             <span>{project.groupName || "未分组"}</span>
             {loading && <span className="kf-ws-loading">正在刷新…</span>}
           </nav>
-          <h1 className="flow-serif-title kf-ws-title">
+          <h1 className="kf-ws-title">
             {projectName}
             {lifecycle && <span className="kf-tag">{lifecycle}</span>}
           </h1>

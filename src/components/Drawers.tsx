@@ -169,7 +169,7 @@ export function PrDetailDrawer({
             <div className="kf-msg">
               <div className="kf-msg-head">
                 <span>PR 描述 · @{active.author}</span>
-                <span className="ks-mono">{formatShortDateTime(active.createdAt)}</span>
+                <span className="ks-tnum">{formatShortDateTime(active.createdAt)}</span>
               </div>
               <div className="kf-msg-body">{maskText(active.body, privacyMasked, "PR 描述已脱敏")}</div>
             </div>
@@ -254,7 +254,7 @@ export function PrDetailDrawer({
                 <div key={c.id} className="kf-msg">
                   <div className="kf-msg-head">
                     <span>@{c.author}</span>
-                    <span className="ks-mono">{formatShortDateTime(c.createdAt)}</span>
+                    <span className="ks-tnum">{formatShortDateTime(c.createdAt)}</span>
                   </div>
                   <div className="kf-msg-body">{c.body}</div>
                 </div>
@@ -410,7 +410,7 @@ export function IssueDetailDrawer({
             <div className="kf-msg">
               <div className="kf-msg-head">
                 <span>@{issue.author}</span>
-                <span className="ks-mono">{formatShortDateTime(issue.createdAt)}</span>
+                <span className="ks-tnum">{formatShortDateTime(issue.createdAt)}</span>
               </div>
               <div className="kf-msg-body">
                 {issue.body ? maskText(issue.body, privacyMasked, "Issue 内容已脱敏") : "（无详细描述）"}
@@ -427,7 +427,7 @@ export function IssueDetailDrawer({
                 <div key={c.id} className="kf-msg">
                   <div className="kf-msg-head">
                     <span>@{c.author}</span>
-                    <span className="ks-mono">{formatShortDateTime(c.createdAt)}</span>
+                    <span className="ks-tnum">{formatShortDateTime(c.createdAt)}</span>
                   </div>
                   <div className="kf-msg-body">{c.body}</div>
                 </div>

@@ -270,7 +270,7 @@ export function ChroniclePosterModal({
         </div>
 
         {lastSavedPath && (
-          <footer className="kf-poster-foot ks-mono">
+          <footer className="kf-poster-foot ks-tnum">
             已保存：{lastSavedPath}
           </footer>
         )}

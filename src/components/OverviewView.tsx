@@ -5,7 +5,6 @@ import {
   Copy,
   GitCommitHorizontal,
   MessageSquareText,
-  PenLine,
   Play,
   RefreshCw,
 } from "lucide-react";
@@ -37,7 +36,6 @@ interface Props {
   scanning: boolean;
   privacyMasked: boolean;
   onScanAll: () => void;
-  onOpenNewNote: () => void;
   onOpenProject: (projectId: string) => void;
   onOpenSession: (sessionId: string) => void;
   onGoSessions: () => void;
@@ -137,7 +135,6 @@ export function OverviewView({
   scanning,
   privacyMasked,
   onScanAll,
-  onOpenNewNote,
   onOpenProject,
   onOpenSession,
   onGoSessions,
@@ -274,9 +271,6 @@ export function OverviewView({
         sub={data.briefing}
         actions={
           <>
-            <button type="button" className="kf-btn is-ghost" onClick={onOpenNewNote}>
-              <PenLine size={14} /> 记一笔
-            </button>
             <button type="button" className="kf-btn" disabled={scanning} onClick={onScanAll}>
               <RefreshCw size={14} className={scanning ? "ks-spin" : ""} />
               {scanning ? "正在盘点…" : "盘点"}
@@ -584,7 +578,7 @@ export function OverviewView({
                           else if (ev.projectId) onOpenProject(ev.projectId);
                         }}
                       >
-                        <span className="kf-tl-time ks-mono">{formatClock(ts)}</span>
+                        <span className="kf-tl-time ks-tnum">{formatClock(ts)}</span>
                         <span className="kf-tl-mark" aria-hidden="true">
                           {ev.kind === "commit" ? (
                             <span className="kf-tl-commit" />

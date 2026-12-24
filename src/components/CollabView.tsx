@@ -113,7 +113,7 @@ export function CollabView({
         title="GitHub 协作收件箱"
         sub={
           <>
-            跨 {ghProjects.length} 个已绑定 GitHub 仓库集中处理 Pull Requests、Issues 与 Releases
+            {ghProjects.length} 个仓库的 PR、Issue 与版本
           </>
         }
         actions={
@@ -259,7 +259,7 @@ export function CollabView({
                       )}
                     </div>
                   </div>
-                  <span className="ks-mono" style={{ fontSize: 12, color: "var(--ks-muted)", flexShrink: 0 }}>
+                  <span className="ks-tnum" style={{ fontSize: 12, color: "var(--ks-muted)", flexShrink: 0 }}>
                     {formatRelativeTime(pr.updatedAt)}
                   </span>
                 </div>
@@ -305,7 +305,7 @@ export function CollabView({
                       <span>{issue.commentsCount} 评论</span>
                     </div>
                   </div>
-                  <span className="ks-mono" style={{ fontSize: 12, color: "var(--ks-muted)", flexShrink: 0 }}>
+                  <span className="ks-tnum" style={{ fontSize: 12, color: "var(--ks-muted)", flexShrink: 0 }}>
                     {formatRelativeTime(issue.updatedAt)}
                   </span>
                 </div>
@@ -334,7 +334,7 @@ export function CollabView({
                     </div>
                     <div className="kf-row-sub">
                       <span>{rel.name}</span>
-                      <span className="ks-mono">{formatRelativeTime(rel.publishedAt)}</span>
+                      <span className="ks-tnum">{formatRelativeTime(rel.publishedAt)}</span>
                     </div>
                   </div>
                   <ExternalLink size={14} style={{ color: "var(--ks-muted)" }} />

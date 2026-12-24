@@ -399,7 +399,7 @@ export function ChronicleView({
       <CoverPlate
         variant="page"
         title="项目演进手记"
-        sub="串联多 Agent 协作轨迹、关键 Prompt 意图、Git 代码增长与实机画面，把从 0 到 1 的创造过程策展为高清长图海报"
+        sub="把从 0 到 1 的过程，整理成一篇图文"
         actions={
           <>
             <button
@@ -552,7 +552,7 @@ export function ChronicleView({
                   }}
                 >
                   <span>{sc.label}</span>
-                  <span className="kf-chr-chip-stat ks-mono">
+                  <span className="kf-chr-chip-stat ks-tnum">
                     {sc.commits}c · {sc.sessions}ai
                   </span>
                 </button>
@@ -577,7 +577,7 @@ export function ChronicleView({
             <div className="kf-chr-story-grid">
               <div className="kf-chr-story-fields">
                 <div className="kf-chr-story-badge-row">
-                  <span className="kf-pill is-accent ks-mono">
+                  <span className="kf-pill is-accent ks-tnum">
                     {chronicle.firstDate} → {chronicle.lastDate} · {chronicle.totalSpanDays} 天
                   </span>
                   {chronicle.scopeKeyword && (
@@ -684,7 +684,7 @@ export function ChronicleView({
               <div className="kf-kpi-val ks-tnum">
                 {chronicle.totalSpanDays} 天
               </div>
-              <div className="kf-kpi-foot ks-mono">
+              <div className="kf-kpi-foot ks-tnum">
                 {chronicle.activeDays} 天活跃 · {chronicle.firstDate.slice(5)} ~ {chronicle.lastDate.slice(5)}
               </div>
             </div>
@@ -694,7 +694,7 @@ export function ChronicleView({
               <div className="kf-kpi-val ks-tnum">
                 +{formatLinesCompact(chronicle.totalAdditions)}
               </div>
-              <div className="kf-kpi-foot ks-mono">
+              <div className="kf-kpi-foot ks-tnum">
                 净增 {chronicle.netLines >= 0 ? "+" : ""}
                 {formatLinesCompact(chronicle.netLines)} · {chronicle.totalCommits} 提交
               </div>
@@ -713,7 +713,7 @@ export function ChronicleView({
             <div className="kf-kpi-card">
               <div className="kf-kpi-label">多 Agent 并行推进</div>
               <div className="kf-kpi-val ks-tnum">{chronicle.parallelDays} 天并行</div>
-              <div className="kf-kpi-foot ks-mono">
+              <div className="kf-kpi-foot ks-tnum">
                 {chronicle.triAgentDays > 0
                   ? `三端同日 ${chronicle.triAgentDays} 天 · 峰值 ${chronicle.peakConcurrency} 路并发`
                   : `峰值 ${chronicle.peakConcurrency} 路并发 · ${chronicle.totalTurns} 轮对话`}
@@ -744,7 +744,7 @@ export function ChronicleView({
                     chronicle.totalTokenOutput,
                   );
                   return (
-                    <div className="kf-chr-tok-badge ks-mono">
+                    <div className="kf-chr-tok-badge ks-tnum">
                       <span>总吞吐 {formatTokens(tok.total)} tok</span>
                       {tok.cacheHitRate !== null && (
                         <span className="kf-pill is-good">缓存命中 {formatPercent(tok.cacheHitRate)}</span>
@@ -778,7 +778,7 @@ export function ChronicleView({
               )}
             </div>
 
-            <div className="kf-chr-agent-stats ks-mono">
+            <div className="kf-chr-agent-stats ks-tnum">
               <span className="kf-pill is-claude">
                 Claude Code · {claudeCnt} 场 ({Math.round((claudeCnt / totalAi) * 100)}%) ·{" "}
                 {chronicle.turnsBySource["claude"] ?? 0} 轮
@@ -921,7 +921,7 @@ export function ChronicleView({
                             {checked ? <CheckSquare size={17} /> : <Square size={17} />}
                           </button>
 
-                          <span className="kf-pill is-accent ks-mono">
+                          <span className="kf-pill is-accent ks-tnum">
                             Day {m.dayIndex} · {m.date.slice(5)}
                           </span>
                           <span className="kf-pill">{item.phaseTag}</span>
@@ -935,7 +935,7 @@ export function ChronicleView({
                             );
                           })}
 
-                          <div className="kf-chr-node-metrics ks-mono">
+                          <div className="kf-chr-node-metrics ks-tnum">
                             {m.turnCount > 0 && <span>{m.turnCount} 轮</span>}
                             {m.commitCount > 0 && (
                               <span>

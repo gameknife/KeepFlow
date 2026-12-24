@@ -371,7 +371,7 @@ export function SessionsView({
                         <span className="kf-sess-row-top">
                           <span className={`flow-dot ${sm.className}`} aria-label={sm.label} />
                           <span className="kf-sess-row-title">{title}</span>
-                          <span className="kf-sess-row-time ks-mono">{clockTime(ts)}</span>
+                          <span className="kf-sess-row-time ks-tnum">{clockTime(ts)}</span>
                         </span>
                         {showSummary && <span className="kf-sess-row-sum">{summary}</span>}
                         <span className="kf-sess-row-meta">

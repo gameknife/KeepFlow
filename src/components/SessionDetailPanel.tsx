@@ -684,7 +684,7 @@ export function SessionDetailPanel({
                   </span>
                 )}
                 {limitStatus?.isLimited && limitStatus.resetsAt && (
-                  <span className="kf-pill is-warn ks-mono">
+                  <span className="kf-pill is-warn ks-tnum">
                     预计 {formatShortDateTime(limitStatus.resetsAt)} 恢复
                   </span>
                 )}
@@ -724,7 +724,7 @@ export function SessionDetailPanel({
                   >
                     {jobStatusLabel(scheduledJob.status)}
                   </span>
-                  <span className="ks-mono kf-limit-job-time">
+                  <span className="ks-tnum kf-limit-job-time">
                     {formatShortDateTime(scheduledJob.scheduledAt)}
                     {scheduledJob.status === "pending"
                       ? ` · ${formatCountdown(scheduledJob.scheduledAt, nowTick)}`
@@ -931,7 +931,7 @@ export function SessionDetailPanel({
                           {maskText(c.subject, privacyMasked, "关联提交")}
                         </div>
                       </div>
-                      <span className="ks-mono" style={{ fontSize: 12, color: "var(--ks-muted)", flexShrink: 0 }}>
+                      <span className="ks-tnum" style={{ fontSize: 12, color: "var(--ks-muted)", flexShrink: 0 }}>
                         +{c.additions} / -{c.deletions}
                       </span>
                     </div>
@@ -1036,7 +1036,7 @@ export function SessionDetailPanel({
                       <div className="kf-row-sub">
                         <span>{ch.turnCount} 轮</span>
                         {chTok.total > 0 && (
-                          <span className="ks-mono">
+                          <span className="ks-tnum">
                             {formatTokens(chTok.total)} tok
                             {chTok.cacheHitRate !== null
                               ? ` · 命中 ${formatPercent(chTok.cacheHitRate)}`
